@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>DuoSolver</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <span class="logo">D</span>
+        <div>
+          <h1>DuoSolver</h1>
+          <p>Só exercícios textuais</p>
+        </div>
+        <div class="font-controls" aria-label="Tamanho da fonte">
+          <button id="fontDecrease" type="button" aria-label="Diminuir fonte">−</button>
+          <span id="fontScaleValue">100%</span>
+          <button id="fontIncrease" type="button" aria-label="Aumentar fonte">+</button>
+        </div>
+      </header>
+
+      <div class="local-card">
+        <span class="local-badge">LOCAL</span>
+        <div>
+          <strong>Ollama no seu computador</strong>
+          <p>Sem chave, assinatura ou cobrança por exercício.</p>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div>
+          <label for="model">Modelo</label>
+          <input id="model" type="text" value="qwen3:14b" autocomplete="off" />
+        </div>
+        <div>
+          <label for="target">Duração</label>
+          <input id="target" type="text" value="∞" aria-label="Até acabar a sessão" readonly />
+        </div>
+      </div>
+
+      <button id="testOllama" class="secondary" type="button">Testar Ollama</button>
+
+      <label class="monitor-row" for="monitoringToggle">
+        <span>
+          <strong>Aprender no modo manual</strong>
+          <small>Observa acertos e correções sem controlar a página.</small>
+        </span>
+        <input id="monitoringToggle" type="checkbox" role="switch" />
+      </label>
+
+      <div class="actions">
+        <button id="start" class="primary" type="button">Iniciar</button>
+        <button id="stop" class="danger" type="button">Parar</button>
+        <span id="versionLabel" class="version-label" aria-label="Versão da extensão">v0.0.0</span>
+      </div>
+
+      <section class="status-card" aria-live="polite">
+        <span id="statusDot" class="dot"></span>
+        <div>
+          <strong id="status">Parado</strong>
+          <p id="progress">0/0 (0%)</p>
+        </div>
+      </section>
+
+      <p id="error" class="error" role="alert"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

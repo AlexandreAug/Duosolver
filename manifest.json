@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwBoPb4SKBjTBhp1NfYEMsq8L/qHKk/E+pQMEIPXyixT0RYHn0C2iraHUUkjyUpPdh4wNCebpzjkXIbXkgjnS2/tr7TB3d+1ZMvDOTmfjAkwcJ4jmRr3BdYCNfM2mcBvK2fTCgM8g7HPro732hL8iMkd3fu5y1+6x6qxq5UF4TO6iJJ8gPWQ2HY9Tf3magLMMh/3JPktecZQ4GEToyJQ5b4SSpp1077BPB8hTZjvX2UbqF5m4wN2gVGiylsqWeEHilEvGuA2CpnVf1ZjXJVCAT3vOqMfNyqjcS7M5S6/V6e11aLIrratPO1VrrRVu+9PnsDmi9iAqmXKUkY6rxAOP8wIDAQAB",
+  "name": "DuoSolver",
+  "version": "0.58.0",
+  "description": "Resolve uma quantidade definida de exercícios textuais do Duolingo.",
+  "permissions": ["activeTab", "storage", "scripting"],
+  "host_permissions": [
+    "https://www.duolingo.com/*",
+    "http://localhost:11434/*",
+    "http://127.0.0.1:11434/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "DuoSolver",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.duolingo.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

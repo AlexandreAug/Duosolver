@@ -1,0 +1,21 @@
+# Segredos e configurações locais
+.env
+.env.*
+!.env.example
+
+# Dependências e artefatos
+node_modules/
+dist/
+coverage/
+*.log
+*.zip
+
+# Arquivos do sistema e editores
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Dados locais exportados pelo DuoSolver
+duosolver-memory*.json
+duosolver-diagnostics*.json
