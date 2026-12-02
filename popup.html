@@ -29,15 +29,9 @@
         </div>
       </div>
 
-      <div class="grid">
-        <div>
-          <label for="model">Modelo</label>
-          <input id="model" type="text" value="qwen3:14b" autocomplete="off" />
-        </div>
-        <div>
-          <label for="target">Duração</label>
-          <input id="target" type="text" value="∞" aria-label="Até acabar a sessão" readonly />
-        </div>
+      <div>
+        <label for="model">Modelo</label>
+        <input id="model" type="text" value="qwen3:14b" autocomplete="off" />
       </div>
 
       <button id="testOllama" class="secondary" type="button">Testar Ollama</button>
@@ -45,7 +39,7 @@
       <label class="monitor-row" for="monitoringToggle">
         <span>
           <strong>Aprender no modo manual</strong>
-          <small>Observa acertos e correções sem controlar a página.</small>
+          <small>Guarda acertos e erros. Ao tocar ou digitar, a automação pausa.</small>
         </span>
         <input id="monitoringToggle" type="checkbox" role="switch" />
       </label>
@@ -64,8 +58,46 @@
         </div>
       </section>
 
+      <details class="memory-panel">
+        <summary>Memória e desempenho</summary>
+        <p id="memoryStats" aria-live="polite"></p>
+        <button id="exportMemory" class="secondary" type="button">Exportar memória e diagnóstico</button>
+        <button id="clearMemory" class="secondary" type="button">Apagar memória de respostas</button>
+        <div id="clearMemoryConfirm" class="clear-confirm" hidden>
+          <strong>Apagamento protegido</strong>
+          <p>Isso remove respostas aprendidas, correções e rejeições salvas. Para continuar, digite exatamente <code>APAGAR MEMÓRIA</code>.</p>
+          <input id="clearMemoryPhrase" type="text" autocomplete="off" spellcheck="false" placeholder="APAGAR MEMÓRIA" aria-label="Digite APAGAR MEMÓRIA" />
+          <div class="confirm-actions">
+            <button id="clearMemoryCancel" class="secondary" type="button">Cancelar</button>
+            <button id="clearMemoryNext" class="danger" type="button" disabled>Sim, desejo apagar a memória</button>
+          </div>
+        </div>
+        <div id="clearMemoryFinalConfirm" class="clear-confirm" hidden>
+          <strong>Última confirmação</strong>
+          <p>Esta ação não pode ser desfeita. Digite exatamente <code>APAGAR TUDO</code> para confirmar.</p>
+          <input id="clearMemoryFinalPhrase" type="text" autocomplete="off" spellcheck="false" placeholder="APAGAR TUDO" aria-label="Digite APAGAR TUDO" />
+          <div class="confirm-actions">
+            <button id="clearMemoryFinalCancel" class="secondary" type="button">Cancelar</button>
+            <button id="clearMemoryFinalButton" class="danger" type="button" disabled>Sim, apagar definitivamente</button>
+          </div>
+        </div>
+      </details>
+      <details class="performance-panel">
+        <summary>Indicadores de desempenho</summary>
+        <p class="panel-description">Acompanhe se o modelo está acertando mais, precisando de menos revisão e respondendo mais rápido. Os registros são agregados a cada minuto.</p>
+        <dl class="performance-indicators">
+          <div><dt>Acerto confirmado</dt><dd id="performanceAccuracy">Sem dados</dd><small>Percentual dos resultados oficiais do Duolingo que foram corretos.</small></div>
+          <div><dt>Intervenções ou erros</dt><dd id="performanceFailures">0</dd><small>Falhas da automação ou respostas rejeitadas que exigem supervisão.</small></div>
+          <div><dt>Revisões com raciocínio</dt><dd id="performanceThinking">0</dd><small>Chamadas extras usadas para revisar uma resposta duvidosa.</small></div>
+          <div><dt>Tempo médio de análise</dt><dd id="performanceDuration">Sem dados</dd><small>Tempo médio entre o início e o resultado de cada análise.</small></div>
+          <div><dt>Correções aprendidas</dt><dd id="performanceCorrections">0</dd><small>Respostas oficiais ou correções manuais que entraram na memória.</small></div>
+          <div><dt>Tendência recente</dt><dd id="performanceTrend">Sem dados</dd><small>Compara os últimos 5 minutos com os 5 minutos anteriores.</small></div>
+        </dl>
+        <p id="performanceWindow" class="performance-window" aria-live="polite"></p>
+      </details>
       <p id="error" class="error" role="alert"></p>
     </main>
+    <script src="shared.js"></script>
     <script src="popup.js"></script>
   </body>
 </html>
