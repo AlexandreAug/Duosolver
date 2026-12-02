@@ -1,0 +1,13 @@
+{
+  "name": "duosolver",
+  "version": "0.60.29",
+  "private": true,
+  "description": "Extensão local do DuoSolver",
+  "scripts": {
+    "test": "node tests/run-tests.js",
+    "check": "node tests/check-syntax.js",
+    "test:browser": "node tests/browser.test.js",
+    "test:browser:progress": "node tests/progress-browser.test.js",
+    "version:bump": "node scripts/bump-version.js"
+  }
+}

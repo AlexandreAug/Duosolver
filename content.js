@@ -1,9 +1,14 @@
 (() => {
+  const previousInstance = window.__duosolverContentInstance;
+  if (previousInstance?.isAlive?.()) return;
+
+  const { MESSAGES } = DuoSolverShared;
+  const DOM = DuoSolverDom;
+  const CLASSIFIER = DuoSolverClassifier;
   const state = {
     running: false,
     paused: false,
     monitoringEnabled: false,
-    target: 0,
     completed: 0,
     correct: 0,
     pendingSkip: false,
@@ -13,18 +18,36 @@
     runId: 0,
     currentChallengeKey: "",
     currentChallengeLabel: "",
-    lastCorrectionSignature: "",
-    repeatedCorrectionCount: 0,
-    lastWordBankSwitchKey: "",
+    currentTargetLanguage: "",
     lastAttemptAnswer: "",
     lastProcessedFeedbackSignature: "",
-    consecutiveErrors: 0,
     automaticRecoveryCount: 0,
-    storyContext: []
+    storyContext: [],
+    currentChallengeDescriptor: null,
+    activeSolveRequestId: "",
+    solveRequestSerial: 0,
+    solveFailureCount: 0,
+    textAttemptCounts: new Map(),
+    currentChallengePage: null,
+    countedFeedback: ""
   };
+  const instanceId = `${Date.now()}:${Math.random().toString(36).slice(2)}`;
+  let feedbackSerial = 0;
+  let feedbackEvent = null;
+  let solveObserver = null;
+  let solveTimer = 0;
   let monitorTimer = 0;
   let monitorBusy = false;
+  let monitorPending = false;
   let contextInvalidated = false;
+  let monitorObserver = null;
+  let elementSerial = 0;
+  const elementIds = new WeakMap();
+  let currentElementsById = new Map();
+
+  window.__duosolverContentInstance = {
+    isAlive: () => extensionContextAvailable()
+  };
 
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const TIMING = Object.freeze({
@@ -36,20 +59,47 @@
     focusStep: 15,
     progressPoll: 40
   });
-  const TEXT_INPUT_SELECTOR = "input:not([type='hidden']):not([type='checkbox']):not([type='radio']):not([type='button']):not([type='submit']):not([type='reset']):not([type='file']):not([type='range']):not([type='color'])";
+  const TEXT_INPUT_SELECTOR = DOM.NATIVE_TEXT_SELECTOR;
   const normalize = (value) => (value || "").replace(/\s+/g, " ").trim();
   const fold = (value) => normalize(value).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const decodeHtmlEntities = (value) => String(value || "").replace(
+    /&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z][a-z0-9]+));/gi,
+    (entity, hex, decimal, named) => {
+      if (hex || decimal) {
+        const codePoint = Number.parseInt(hex || decimal, hex ? 16 : 10);
+        return Number.isFinite(codePoint) && codePoint >= 0 && codePoint <= 0x10FFFF
+          ? String.fromCodePoint(codePoint) : entity;
+      }
+      return ({ amp: "&", apos: "'", gt: ">", lt: "<", nbsp: " ", quot: '"' })[named.toLowerCase()] || entity;
+    }
+  );
+  const extensionVersion = () => {
+    try {
+      const manifestVersion = chrome.runtime?.getManifest?.().version;
+      if (manifestVersion) return String(manifestVersion);
+    } catch (_cause) {
+      // Fall back to the bundled protocol version in restricted contexts.
+    }
+    return DuoSolverShared.VERSION;
+  };
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-    if (message?.type === "DUOSOLVER_START") {
+    if (message?.type === MESSAGES.getState) {
+      sendResponse({ ok: true, state: publicState() });
+      return;
+    }
+
+    if (message?.type === MESSAGES.start) {
       if (state.running) {
         sendResponse({ ok: true, state: publicState() });
         return;
       }
+      feedbackEvent = null;
       Object.assign(state, {
+        currentChallengePage: null,
+        countedFeedback: "",
         running: true,
         paused: false,
-        target: message.target,
         completed: 0,
         correct: 0,
         pendingSkip: false,
@@ -58,14 +108,16 @@
         phase: "answer",
         currentChallengeKey: "",
         currentChallengeLabel: "",
-        lastCorrectionSignature: "",
-        repeatedCorrectionCount: 0,
-        lastWordBankSwitchKey: "",
+        currentTargetLanguage: "",
         lastAttemptAnswer: "",
         lastProcessedFeedbackSignature: "",
-        consecutiveErrors: 0,
         automaticRecoveryCount: 0,
         storyContext: [],
+        currentChallengeDescriptor: null,
+        activeSolveRequestId: "",
+        solveRequestSerial: 0,
+        solveFailureCount: 0,
+        textAttemptCounts: new Map(),
         runId: state.runId + 1
       });
       publish();
@@ -73,7 +125,7 @@
       sendResponse({ ok: true, state: publicState() });
     }
 
-    if (message?.type === "DUOSOLVER_RESUME") {
+    if (message?.type === MESSAGES.resume) {
       if (!state.paused) {
         sendResponse({ ok: true, state: publicState() });
         return;
@@ -82,7 +134,7 @@
       sendResponse({ ok: true, state: publicState() });
     }
 
-    if (message?.type === "DUOSOLVER_STOP") {
+    if (message?.type === MESSAGES.stop) {
       stop("Parado pelo usuário");
       sendResponse({ ok: true, state: publicState() });
     }
@@ -92,30 +144,36 @@
     if (area !== "local" || !changes.monitoringEnabled) return;
     state.monitoringEnabled = Boolean(changes.monitoringEnabled.newValue);
     if (state.monitoringEnabled) {
+      startMonitorObserver();
       if (!state.running && !state.paused) state.status = "Monitorando atividade manual";
       schedulePassiveMonitoring(0);
-    } else if (!state.running && !state.paused) {
-      state.status = "Parado";
-      state.error = "";
+    } else {
+      stopMonitorObserver();
+      if (!state.running && !state.paused) {
+        state.status = "Parado";
+        state.error = "";
+      }
     }
     publish();
   });
 
   function resumeAfterIntervention() {
+    state.solveFailureCount = 0;
+    state.textAttemptCounts.clear();
     state.running = true;
     state.paused = false;
     state.error = "";
     state.runId += 1;
-    captureManualAnswer();
+    const runId = state.runId;
+    const filledAnswer = captureManualAnswer();
     const continueButton = findProgressButton("continue");
     const checkButton = continueButton ? null : findProgressButton("check");
     if (continueButton) {
       state.phase = "advance";
       state.status = "Retomando após intervenção";
-    } else if (checkButton) {
-      clickElement(checkButton);
+    } else if (checkButton && filledAnswer && clickProgressButton(checkButton, runId)) {
       state.phase = "advance";
-      state.status = "Verificando resposta manual";
+      state.status = "Verificando resposta já preenchida";
     } else {
       state.phase = "answer";
       state.status = "Retomando exercício";
@@ -125,7 +183,7 @@
   }
 
   async function run(runId) {
-    while (isCurrent(runId) && (state.target === 0 || state.completed < state.target)) {
+    while (isCurrent(runId)) {
       try {
         if (state.phase === "advance") {
           await advance(runId);
@@ -134,12 +192,30 @@
         }
       } catch (cause) {
         if (!isCurrent(runId)) return;
-        if (recoverVisibleFeedback()) continue;
+        if (/^ERRO 321 - /u.test(cause?.message || '')) {
+          fail(cause.message);
+          return;
+        }
+        try {
+          if (recoverVisibleFeedback()) continue;
+        } catch (_recoveryCause) {
+          // A second DOM-read failure must not leave running=true with the
+          // last "Lendo exercício" status and an unhandled run promise.
+        }
+        if (state.solveFailureCount < 4) {
+          state.solveFailureCount += 1;
+          cancelActiveSolveRequest();
+          state.phase = "answer";
+          state.status = `Relendo exercício e tentando novamente (${state.solveFailureCount}/4)`;
+          state.error = "";
+          publish();
+          await delay(500 * state.solveFailureCount);
+          continue;
+        }
         fail(cause?.message || "Erro inesperado.");
         return;
       }
     }
-    if (isCurrent(runId) && state.target > 0 && state.completed >= state.target) stop("Meta concluída");
   }
 
   function recoverVisibleFeedback() {
@@ -153,19 +229,12 @@
     return true;
   }
 
+  function readFeedback() {
+    return DuoSolverFeedback.read(document.body, isVisible);
+  }
+
   function isEvaluatedFeedbackScreen() {
-    const root = document.querySelector("main") || document.body;
-    const text = fold(root.innerText || "");
-    const feedbackPhrases = [
-      "resposta correta", "correct answer", "respuesta correcta",
-      "resposta certa", "answer accepted", "resposta incorreta", "incorrect answer",
-      "excelente", "muito bem", "great job", "awesome", "perfect", "perfeito", "bien hecho"
-    ];
-    const feedbackMetadata = [...root.querySelectorAll("[data-test], [data-testid]")].some((element) => {
-      const metadata = fold(`${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`);
-      return ["blame", "correct", "incorrect", "feedback"].some((token) => metadata.includes(token));
-    });
-    return feedbackMetadata || feedbackPhrases.some((phrase) => text.includes(fold(phrase)));
+    return readFeedback().outcome !== 'unknown';
   }
 
   async function answerCurrent(runId) {
@@ -175,22 +244,36 @@
     dismissWordTranslationHints();
 
     if (isCommercialScreen()) {
-      throw new Error("Tela de assinatura ou pagamento detectada. Nenhuma opção foi selecionada; feche-a manualmente e pressione Continuar.");
+      throw new Error("ERRO 400 - Tela de assinatura ou pagamento detectada. Nenhuma opção foi selecionada; feche-a manualmente e pressione Continuar.");
     }
 
-    if (await recoverExitDialog()) {
+    if (await recoverExitDialog(runId)) {
       state.status = "Retornando ao exercício";
       publish();
       await delay(TIMING.afterDialog);
       return;
     }
 
-    if (finishSessionIfNeeded()) return;
+    if (!isCurrent(runId)) return;
+    if (finishSessionIfNeeded(runId)) return;
 
     const transitionContinue = findProgressButton("continue");
     if (transitionContinue) {
       await passThroughContinue(transitionContinue, runId);
       return;
+    }
+
+    // A late-enabled Check must submit the answer already filled, instead of
+    // asking the model to overwrite it during automatic recovery.
+    if (state.solveFailureCount > 0 && state.lastAttemptAnswer &&
+        makeChallengeKey(snapshot()) === state.currentChallengeKey) {
+      const lateCheck = findProgressButton("check");
+      if (lateCheck && clickProgressButton(lateCheck, runId)) {
+        state.phase = "advance";
+        state.status = "Verificando resposta já preenchida";
+        publish();
+        return;
+      }
     }
 
     // Duolingo exposes the explicit "can't listen/speak now" control only on
@@ -205,22 +288,42 @@
       runId,
       Boolean(earlyNonTextualMode)
     );
+    if (!isCurrent(runId)) return;
     if (await applyNonTextualHandling(earlyNonTextualHandled, earlyNonTextualScreen, runId)) return;
+    if (!isCurrent(runId)) return;
     if (earlyNonTextualMode) {
-      throw new Error("Exercício de áudio/voz detectado, mas o controle para ignorá-lo não ficou disponível.");
+      throw new Error("ERRO 401 - Exercício de áudio/voz detectado, mas o controle para ignorá-lo não ficou disponível.");
     }
 
+    let readinessSignature = "";
+    let readinessStableSince = 0;
     const ready = await waitFor(() => {
       const continueButton = findProgressButton("continue");
       if (continueButton) return { kind: "continue", button: continueButton };
+      const quickSignature = quickExerciseSignature();
+      if (!quickSignature) return null;
+      if (quickSignature !== readinessSignature) {
+        readinessSignature = quickSignature;
+        readinessStableSince = Date.now();
+        return null;
+      }
+      if (Date.now() - readinessStableSince < 100) return null;
       const visiblePage = snapshot();
       if (!visiblePage.elements.length) return null;
-      if (visiblePage.storyMode && visiblePage.exerciseType === "general") return null;
+      if (visiblePage.exerciseType === "general") return null;
+      if (visiblePage.exerciseType === "word_bank" &&
+          !visiblePage.wordBankTokens?.length &&
+          !findProgressButton("check")) return null;
       return { kind: "exercise", page: visiblePage };
-    }, 15000, runId, 80);
+    }, 15000, runId, 120);
+    if (!isCurrent(runId)) return;
     if (!ready) {
-      if (finishSessionIfNeeded()) return;
-      throw new Error("Não encontrei uma atividade textual aberta.");
+      if (finishSessionIfNeeded(runId)) return;
+      const unreadable = snapshot();
+      if (/complete a frase|complete a traducao|complete the sentence|fill in the blank/i.test(fold(unreadable.pageText))) {
+        throw new Error('ERRO 402 - Este exercício exige uma lacuna de escrita, mas não encontrei um campo editável inequívoco. As dicas de tradução foram ignoradas.');
+      }
+      throw new Error("ERRO 403 - Não encontrei uma atividade textual aberta.");
     }
     if (ready.kind === "continue") {
       await passThroughContinue(ready.button, runId);
@@ -235,51 +338,85 @@
 
     const nonTextualMode = detectNonTextualMode();
     const previousAudioScreen = nonTextualMode ? screenSignature() : "";
-    const audioHandled = nonTextualMode ? await handleAudioOrSpeech(nonTextualMode) : null;
+    const audioHandled = nonTextualMode ? await handleAudioOrSpeech(nonTextualMode, runId) : null;
+    if (!isCurrent(runId)) return;
     if (await applyNonTextualHandling(audioHandled, previousAudioScreen, runId)) return;
+    if (!isCurrent(runId)) return;
     if (nonTextualMode) {
-      throw new Error("Exercício de áudio/voz detectado, mas não encontrei 'não consigo ouvir/falar' nem o botão Pular.");
+      throw new Error("ERRO 404 - Exercício de áudio/voz detectado, mas não encontrei 'não consigo ouvir/falar' nem o botão Pular.");
     }
 
     const page = ready.page || snapshot();
-    const wordBankSwitchKey = makeChallengeKey(page);
-    if (page.exerciseType === "text_input" && state.lastWordBankSwitchKey !== wordBankSwitchKey &&
-        isEnglishToPortugueseChallenge(page) &&
-        await switchToWordBankIfAvailable()) {
-      state.lastWordBankSwitchKey = wordBankSwitchKey;
-      state.status = "Mudando para banco de palavras";
+    if (page.exerciseType === "word_bank" && !page.wordBankTokens?.length) {
+      const check = findProgressButton("check");
+      if (check) {
+        clickProgressButton(check, runId);
+        state.phase = "advance";
+        state.status = "Verificando resposta já montada";
+        publish();
+        await delay(80);
+        return;
+      }
+      state.status = "Aguardando cartões do banco";
       publish();
-      await delay(TIMING.afterNavigation);
+      await delay(180);
       return;
     }
     state.pendingSkip = false;
     rememberCurrentChallenge(page);
-    const learning = await getLearningRecord(state.currentChallengeKey);
+    const learning = await getLearningRecord(state.currentChallengeKey, page);
+    if (!isCurrent(runId)) return;
     const preferredAnswer = learning.answer;
     if (preferredAnswer) page.preferredAnswer = preferredAnswer;
     page.rejectedAnswers = learning.rejectedAnswers;
     page.mistakeCount = learning.mistakeCount;
+    page.learningExamples = learning.examples;
 
     let activePage = page;
     let previousFingerprint = pageFingerprint(activePage);
     for (let round = 0; round < 6; round += 1) {
-      activePage.retryLevel = round;
+      if (!isCurrent(runId)) return;
+      if (activePage.exerciseType === "text_input") {
+        const source = normalize((activePage.challengePromptLines || []).join(" | "));
+        const attempts = (state.textAttemptCounts.get(source) || 0) + 1;
+        state.textAttemptCounts.set(source, attempts);
+        if (attempts > 12) {
+          fail("Esta frase atingiu 12 tentativas sem resolução estável. A repetição foi interrompida.");
+          return;
+        }
+      }
+      activePage.retryLevel = round + state.solveFailureCount;
+      activePage.previousAttempt = state.lastAttemptAnswer;
       state.status = round === 0 ? "Analisando cuidadosamente" : "Reanalisando cuidadosamente";
       publish();
-      const writable = findWritableElement(activePage);
       let response;
-      if (preferredAnswer && writable && activePage.textEntryMode !== "cloze") {
-        state.status = "Usando resposta aprendida";
-        publish();
-        response = {
-          ok: true,
-          solution: { actions: [{ type: "fill", id: writable.id, value: preferredAnswer }] }
-        };
-      } else {
-        response = await chrome.runtime.sendMessage({ type: "DUOSOLVER_SOLVE", snapshot: activePage });
+      {
+        const requestId = `${runId}:${++state.solveRequestSerial}`;
+        state.activeSolveRequestId = requestId;
+        const watch = watchSolvePage(activePage, runId);
+        try {
+          response = await chrome.runtime.sendMessage({
+            type: MESSAGES.solve,
+            requestId,
+            snapshot: activePage
+          });
+        } finally {
+          watch.stop();
+          if (state.activeSolveRequestId === requestId) state.activeSolveRequestId = "";
+        }
+        if (watch.changed()) return;
       }
       if (!isCurrent(runId)) return;
-      if (!response?.ok) throw new Error(response?.error || "Falha ao consultar a IA.");
+      if (!response?.ok) {
+        if (/Não reconheci os controles deste exercício \(word_bank\)/i.test(response?.error || "")) {
+          state.status = "Aguardando cartões do banco";
+          state.error = "";
+          publish();
+          await delay(180);
+          return;
+        }
+        throw new Error(response?.error || "Falha ao consultar a IA.");
+      }
 
       const livePageBeforeAction = snapshot();
       if (makeChallengeKey(livePageBeforeAction) !== makeChallengeKey(activePage)) {
@@ -291,8 +428,11 @@
       }
 
       const actions = response.solution?.actions || [];
-      if (!actions.length) throw new Error("Não consegui resolver este tipo de exercício automaticamente.");
-      const attemptedAnswer = summarizeActions(actions, activePage);
+      if (!actions.length) throw new Error("ERRO 405 - Não consegui resolver este tipo de exercício automaticamente.");
+      const rawAttemptedAnswer = summarizeActions(actions, activePage);
+      const attemptedAnswer = activePage.exerciseType === "text_input"
+        ? completeCapturedTextAnswer(activePage, rawAttemptedAnswer)
+        : rawAttemptedAnswer;
       if (attemptedAnswer && isRejectedAnswer(attemptedAnswer, activePage.rejectedAnswers)) {
         activePage.rejectedAnswers = [...new Set([...(activePage.rejectedAnswers || []), attemptedAnswer])];
         state.status = "Refazendo resposta rejeitada";
@@ -303,10 +443,11 @@
       state.status = "Preenchendo resposta";
       publish();
       const executed = await execute(actions, runId, activePage);
+      if (!isCurrent(runId)) return;
       if (!executed) {
         state.automaticRecoveryCount += 1;
         if (state.automaticRecoveryCount >= 8) {
-          throw new Error("O Duolingo recriou o controle oito vezes seguidas. Não consegui estabilizar esta atividade automaticamente.");
+          throw new Error("ERRO 406 - O Duolingo recriou o controle oito vezes seguidas. Não consegui estabilizar esta atividade automaticamente.");
         }
         state.status = `Controle atualizado; relendo automaticamente (${state.automaticRecoveryCount}/8)`;
         publish();
@@ -317,7 +458,8 @@
       if (!isCurrent(runId)) return;
 
       const progressButton = await waitFor(() =>
-        findProgressButton("continue") || findProgressButton("check"), 900, runId, TIMING.progressPoll);
+        findProgressButton("continue") || findProgressButton("check"), 2500, runId, TIMING.progressPoll);
+      if (!isCurrent(runId)) return;
       if (progressButton && findProgressButton("continue")) {
         state.phase = "advance";
         state.status = "Resposta enviada";
@@ -326,7 +468,9 @@
       }
       const check = progressButton || findProgressButton("check");
       if (check) {
-        clickElement(check);
+        if (!clickProgressButton(check, runId)) {
+          throw new Error("ERRO 407 - O botão Verificar apareceu, mas não aceitou o clique automático.");
+        }
         state.phase = "advance";
         state.status = "Verificando resposta";
         publish();
@@ -337,15 +481,18 @@
       if (actions.some((action) => action.type === "fill")) {
         state.status = "Confirmando o campo com Enter";
         publish();
-        confirmFilledField(actions);
+        confirmFilledField(actions, runId);
         const submitted = await waitFor(() =>
-          findProgressButton("continue") || findProgressButton("check"), 900, runId, TIMING.progressPoll);
+          findProgressButton("continue") || findProgressButton("check"), 2500, runId, TIMING.progressPoll);
+        if (!isCurrent(runId)) return;
         if (submitted) {
           if (findProgressButton("continue")) {
             state.phase = "advance";
             state.status = "Resposta enviada";
           } else {
-            clickElement(submitted);
+            if (!clickProgressButton(submitted, runId)) {
+              throw new Error("ERRO 408 - O botão Verificar apareceu após Enter, mas não aceitou o clique automático.");
+            }
             state.phase = "advance";
             state.status = "Verificando resposta";
           }
@@ -361,20 +508,19 @@
       if (preferredAnswer) nextPage.preferredAnswer = preferredAnswer;
       nextPage.rejectedAnswers = learning.rejectedAnswers;
       nextPage.mistakeCount = learning.mistakeCount;
+      nextPage.learningExamples = learning.examples;
       activePage = nextPage;
       previousFingerprint = nextFingerprint;
     }
-    throw new Error("A resposta exige outra interação, mas o botão Verificar ainda não foi habilitado.");
+    throw new Error("ERRO 409 - A resposta exige outra interação, mas o botão Verificar ainda não foi habilitado.");
   }
 
-  function confirmFilledField(actions) {
+  function confirmFilledField(actions, runId) {
+    if (!isCurrent(runId)) return false;
     const fillAction = [...actions].reverse().find((action) => action.type === "fill");
-    const actionElement = fillAction
-      ? [...document.querySelectorAll("[data-duosolver-id]")]
-        .find((candidate) => candidate.dataset.duosolverId === fillAction.id)
-      : null;
+    const actionElement = fillAction ? currentElementsById.get(fillAction.id) : null;
     const target = (actionElement && resolveWritableTarget(actionElement)) || document.activeElement;
-    if (!target || target === document.body || target === document.documentElement) return false;
+    if (!target?.isConnected || !DOM.isStrictWritableTarget(target)) return false;
     target.focus();
     const keyboardOptions = {
       key: "Enter",
@@ -391,36 +537,32 @@
   }
 
   async function advance(runId) {
-    const continueButton = await waitFor(() => findProgressButton("continue"), 30000, runId, TIMING.progressPoll);
-    if (!continueButton) throw new Error("Não encontrei o botão para continuar após a resposta.");
-    captureManualAnswer();
-    const learnedSuccessfulAnswer = await learnFromSuccessfulFeedback();
-    const learned = await learnFromFeedback();
-    if (!state.pendingSkip) {
-      state.completed += 1;
-      if (!learned) {
-        state.correct += 1;
-        state.consecutiveErrors = 0;
-      }
+    const result = await waitFor(() => {
+      const button = findProgressButton('continue');
+      if (button) return { button };
+      const page = snapshot();
+      if (page.exerciseType !== 'general' &&
+          (makeChallengeKey(page) !== state.currentChallengeKey ||
+           (page.exerciseType === 'text_input' && !captureWritableAnswer()))) return { reread: true };
+      return null;
+    }, 30000, runId, TIMING.progressPoll);
+    if (!isCurrent(runId)) return;
+    if (!result) throw new Error('ERRO 410 - Não encontrei o botão para continuar após a resposta.');
+    if (result.reread) {
+      state.phase = 'answer';
+      state.lastAttemptAnswer = '';
+      state.status = 'Relendo exercício atual';
+      publish();
+      return;
     }
-    state.pendingSkip = false;
-    stopRepeatedCorrectionLoop(learned);
-    state.status = learned
-      ? "Correção do Duolingo aprendida"
-      : (learnedSuccessfulAnswer
-        ? "Resposta correta aprendida; avançando"
-        : (state.completed >= state.target ? "Meta concluída" : "Avançando"));
-    publish();
-    const previousScreen = screenSignature();
-    clickElement(continueButton);
-    state.lastProcessedFeedbackSignature = "";
-    await waitForScreenChange(previousScreen, runId);
-    state.phase = "answer";
+    await passThroughContinue(result.button, runId);
+    if (!isCurrent(runId)) return;
+    state.phase = 'answer';
     publish();
   }
 
   function snapshot() {
-    let counter = 0;
+    currentElementsById = new Map();
     const root = document.querySelector("main") || document.body;
     const candidates = [...root.querySelectorAll([
       "button",
@@ -442,17 +584,18 @@
       "[role='textbox']",
       "[contenteditable]:not([contenteditable='false'])"
     ].join(", "))]
-      .filter(isVisible)
+      .filter(isAnswerCandidateVisible)
       .filter(isModelCandidate)
       .filter((el, index, all) => all.indexOf(el) === index)
       .slice(0, 100);
 
     const elements = candidates.map((el) => {
-      let id = el.dataset.duosolverId;
+      let id = elementIds.get(el);
       if (!id) {
-        id = `ds-${Date.now().toString(36)}-${counter++}`;
-        el.dataset.duosolverId = id;
+        id = `ds-${(++elementSerial).toString(36)}`;
+        elementIds.set(el, id);
       }
+      currentElementsById.set(id, el);
       const rect = el.getBoundingClientRect();
       return {
         id,
@@ -460,8 +603,8 @@
         role: el.getAttribute("role") || "",
         kind: isChoiceElement(el) ? "choice" : "control",
         dataTest: el.getAttribute("data-test") || el.getAttribute("data-testid") || "",
-        text: accessibleElementText(el).slice(0, 220),
-        ariaLabel: normalize(el.getAttribute("aria-label")).slice(0, 180),
+        text: decodeHtmlEntities(numberedChoice(el) || accessibleElementText(el)).slice(0, 220),
+        ariaLabel: decodeHtmlEntities(normalize(el.getAttribute("aria-label"))).slice(0, 180),
         placeholder: normalize(el.getAttribute("placeholder")).slice(0, 150),
         type: el.getAttribute("type") || "",
         writable: isWritableElement(el),
@@ -480,33 +623,38 @@
     });
 
     const pageText = normalize(root.innerText).slice(0, 7000);
-    const translationPrompt = /translate|traduza|escreva em|write (this|in)|como se diz/i.test(fold(pageText));
-    const writableElement = elements.find((item) => item.writable);
+    const audioWordBankPrompt = /forme a frase que voce ouvir|form a sentence you hear|build the sentence you hear/i.test(fold(pageText));
+    const translationPrompt = /translate|traduza|escreva em|write (this|in)|como se diz/i.test(fold(pageText)) || audioWordBankPrompt;
+    const phraseBankPrompt = /complete the next phrase|complete the next sentence|complete a proxima frase|complete a próxima frase|complete a frase seguinte|complete a proxima sentenca|complete a próxima sentença/i.test(pageText) ||
+      /complete the next phrase|complete the next sentence|complete a proxima frase|complete a frase seguinte|complete a proxima sentenca/i.test(fold(pageText));
+    const clozeChoicePrompt = phraseBankPrompt || /complete a traducao|complete the translation|complete a frase|complete o espaco vazio|complete the sentence|fill in the blank|escreva a palavra que falta|write the missing word|escribe la palabra que falta|completa la frase|completa el espacio/i.test(fold(pageText));
+    const matchingPrompt = /combine os pares|combina os pares|combine os cartoes|combina os cartoes|match the pairs|match the cards|pair the cards|match each pair/i.test(fold(pageText));
+    const exerciseContext = translationPrompt || clozeChoicePrompt || matchingPrompt || Boolean(root.querySelector('[data-test*="challenge"], [data-testid*="challenge"]'));
+    const writableCandidates = exerciseContext ? elements.filter((item) => item.writable) : [];
+    const explicitWritable = writableCandidates.filter((item) => /challenge.*(?:input|text)|answer.*input/.test(item.dataTest));
+    const writableElement = explicitWritable.length === 1 ? explicitWritable[0]
+      : writableCandidates.length === 1 ? writableCandidates[0] : null;
     const writable = Boolean(writableElement);
     const progressLabels = ["check", "verificar", "corrigir", "continue", "continuar", "proximo", "next"];
-    const wordBankTokens = elements
+    const allWordBankTokens = elements
       .filter((item) => item.tag === "button" || item.role === "button")
-      .filter((item) => item.text && item.text.length <= 45 && !item.disabled)
-      .filter((item) => !progressLabels.some((label) => fold(item.text) === fold(label)))
+      .filter((item) => !isAudioElementDescriptor(item) && item.kind !== "choice")
+      .filter((item) => item.text && item.text.length <= 45)
+      .filter((item) => !progressLabels.some((label) => fold(item.text) === fold(label)));
+    const wordBankTokens = allWordBankTokens.filter((item) => !item.disabled && !item.selected)
       .map(({ id, text, x, y }) => ({ id, text, x, y }));
     const inlineMeaningPrompt = /choose the (option|word) that means|escolha a (opcao|palavra) que significa|selecione a (opcao|palavra) que significa/i.test(fold(pageText));
-    const storyQuestionPrompt = /what comes next|what happens next|o que vem depois|o que acontece depois/i.test(fold(pageText));
+    const storyQuestionPrompt = /what comes next|what happens next|what does [^\n]{1,80}\b(?:want|wants|would like) to (?:look at|see)|\b(?:want|wants|would like) to look at\b|what is [^\n]{1,80}\blooking at\b|who does [^\n]{1,80}\b(?:want|wants) to see|o que vem depois|o que acontece depois|quer(?:ia|em)? ver|quer(?:ia|em)? olhar para/i.test(fold(pageText));
     const multipleChoicePrompt = inlineMeaningPrompt ||
       /selecione o significado correto|select the correct meaning|elige el significado correcto/i.test(fold(pageText));
-    const clozeChoicePrompt = /complete a frase|complete o espaco vazio|complete the sentence|fill in the blank|escreva a palavra que falta|write the missing word|escribe la palabra que falta|completa la frase|completa el espacio/i.test(fold(pageText));
     const choicePrompt = multipleChoicePrompt || clozeChoicePrompt || storyQuestionPrompt;
     const storyMode = /\/stories?(\/|$)/i.test(location.pathname) ||
       Boolean(root.querySelector("[data-test*='stor'], [data-testid*='stor']")) ||
       elements.some((item) => /stories?|dialogue|conversation/.test(fold(item.dataTest)));
     const rawMultipleChoiceOptions = elements
-      .filter((item) => !isAudioElementDescriptor(item))
-      .filter((item) =>
-        item.kind === "choice" ||
-        /^\d+\s+\S/.test(item.text) ||
-        ((choicePrompt || storyMode) && item.tabIndex === 0 &&
-          item.width >= ((clozeChoicePrompt || inlineMeaningPrompt || storyQuestionPrompt || storyMode) ? 25 : 160) &&
-          (!(clozeChoicePrompt || inlineMeaningPrompt || storyQuestionPrompt || storyMode) || item.width <= 320) &&
-          item.text.length <= 150))
+      .filter((item) => !item.writable && !isAudioElementDescriptor(item))
+      .filter((item) => item.kind === 'choice' ||
+        (clozeChoicePrompt && (item.tag === 'button' || item.role === 'button') && item.text.length <= 100))
       .map(({ id, text, selected, disabled }) => ({
         id,
         text: text.replace(/^\d+\s+/, "").trim(),
@@ -514,13 +662,28 @@
       }))
       .filter((item) => item.text);
     const multipleChoiceOptions = rawMultipleChoiceOptions.filter((item, index, all) =>
-      all.findIndex((other) => fold(other.text) === fold(item.text)) === index);
+      all.findIndex((other) => DuoSolverShared.answerIdentity(other.text) === DuoSolverShared.answerIdentity(item.text)) === index);
+    const matchingCards = matchingPrompt
+      ? elements
+        .filter((item) => (item.kind === "choice" || item.tag === "button" || item.role === "button") && item.text)
+        .filter((item) => !item.disabled)
+        .map(({ id, text, x, y }) => ({ id, text, x, y }))
+        .filter((item, index, all) => all.findIndex((other) => other.id === item.id) === index)
+        .slice(0, 20)
+      : [];
     const hasExplicitChoices = multipleChoiceOptions.length >= 2 && multipleChoiceOptions.length <= 8;
-    const exerciseType = writable && (translationPrompt || clozeChoicePrompt)
-      ? "text_input"
-      : ((choicePrompt || hasExplicitChoices) && multipleChoiceOptions.length >= 2
-        ? "multiple_choice"
-        : (translationPrompt && wordBankTokens.length >= 4 ? "word_bank" : "general"));
+    const exerciseType = CLASSIFIER.classifyExercise({
+      writable,
+      translationPrompt,
+      clozePrompt: clozeChoicePrompt,
+      phraseBankPrompt,
+      audioWordBankPrompt,
+      choicePrompt: choicePrompt || hasExplicitChoices,
+      matchingPrompt,
+      optionCount: multipleChoiceOptions.length,
+      wordBankCount: allWordBankTokens.length,
+      matchingCardCount: matchingCards.length
+    });
     const tokenLabels = new Set(wordBankTokens.map((item) => fold(item.text)));
     const allTextLines = [...new Set((root.innerText || "")
       .split(/\n+/)
@@ -533,51 +696,101 @@
     const challengePromptLines = (exerciseType === "word_bank" ? exercisePromptLines : allTextLines)
       .filter((line) => !progressLabels.some((label) => fold(line) === fold(label)))
       .slice(0, 20);
-    const identityPromptLines = selectIdentityLines(challengePromptLines);
+    const phraseBankPromptLines = phraseBankPrompt
+      ? selectPhraseBankLines(exercisePromptLines)
+      : [];
+    const optionLabels = new Set(multipleChoiceOptions.map((item) => normalize(item.text)));
+    let identityPromptLines = selectIdentityLines(challengePromptLines.filter((line) =>
+      !optionLabels.has(normalize(line.replace(/^\d+\s+/, ''))) &&
+      !(writableElement && normalize(readWritableValue(currentElementsById.get(writableElement.id))) === normalize(line))));
+    const promptNodes = [...root.querySelectorAll('[data-test="challenge-header"], [data-test="challenge-prompt"], [data-testid="challenge-prompt"], [data-test="hint-sentence"]')].filter(isVisible);
+    if (promptNodes.length) {
+      const explicitLines = promptNodes.map((node) => normalize(node.innerText || node.textContent)).filter(Boolean);
+      if (explicitLines.length >= 2) identityPromptLines = [...new Set(explicitLines)];
+    }
+    const writableContext = writableElement ? writableContextForId(writableElement.id) : { before: "", after: "", inline: false };
+    const explicitTargetLanguage = DuoSolverShared.detectTargetLanguage([
+      ...exercisePromptLines,
+      ...identityPromptLines
+    ]);
+    const contextualTargetLanguage = DuoSolverShared.detectTextLanguage([
+      writableContext.before,
+      writableContext.after
+    ]);
+    const targetLanguage = explicitTargetLanguage || contextualTargetLanguage;
 
     return {
+      clientVersion: extensionVersion(),
       pageText,
       elements,
       exerciseType,
+      matchingPrompt,
+      phraseBankPrompt,
+      audioWordBankPrompt,
+      phraseBankPromptLines,
       wordBankTokens: exerciseType === "word_bank" ? wordBankTokens : [],
       multipleChoiceOptions: exerciseType === "multiple_choice" ? multipleChoiceOptions : [],
+      matchingCards: exerciseType === "matching" ? matchingCards : [],
       exercisePromptLines: exerciseType === "word_bank" || exerciseType === "text_input" ? exercisePromptLines : [],
       writableElement: exerciseType === "text_input" ? {
         id: writableElement.id,
-        context: writableContextForId(writableElement.id)
+        context: writableContext
       } : null,
-      textEntryMode: exerciseType === "text_input" && clozeChoicePrompt ? "cloze" : "translation",
+      textEntryMode: exerciseType === "text_input" && (clozeChoicePrompt || Boolean(writableContext.inline))
+        ? "cloze" : "translation",
       storyMode,
       storyContext: state.storyContext.join("\n").slice(-7000),
       challengePromptLines: identityPromptLines,
+      targetLanguage,
       languageHint: document.documentElement.lang || "unknown"
     };
   }
 
+  function quickExerciseSignature() {
+    const root = document.querySelector("main") || document.body;
+    if (!root) return "";
+    const candidate = root.querySelector([
+      DOM.STRICT_WRITABLE_SELECTOR,
+      "[role='radio']", "[role='checkbox']", "[role='option']",
+      "[data-test*='challenge-choice']", "[data-testid*='challenge-choice']",
+      "[data-test*='challenge-tap-token']", "[data-testid*='challenge-tap-token']",
+      "button"
+    ].join(", "));
+    if (!candidate) return "";
+    // Hidden buffers may update every animation frame. They must not reset
+    // the readiness timer for an otherwise unchanged visible exercise.
+    const promptNodes = [...root.querySelectorAll('[data-test="challenge-header"], [data-test="challenge-prompt"], [data-testid="challenge-prompt"], [data-test="hint-sentence"]')].filter(isVisible);
+    const prompt = promptNodes.length
+      ? promptNodes.map((node) => node.innerText || '').join(' | ')
+      : root.innerText || '';
+    return `${normalize(prompt).slice(0, 1400)}|${candidate.tagName}`;
+  }
+
   async function execute(actions, runId, actionPage) {
-    if (actions.length > 40) throw new Error("A IA propôs ações demais; execução cancelada.");
+    if (actions.length > 40) throw new Error("ERRO 411 - A IA propôs ações demais; execução cancelada.");
     for (const action of actions) {
-      if (!isCurrent(runId)) return false;
+      if (!isCurrent(runId) || isEvaluatedFeedbackScreen() || makeChallengeKey(snapshot()) !== makeChallengeKey(actionPage)) return false;
       const id = typeof action.id === "string" ? action.id : "";
       const element = resolveActionElement(id, actionPage);
       if (action.type === "click") {
         if (!element || !isVisible(element)) {
           return false;
         }
-        if (isForbiddenControl(element)) throw new Error("A IA tentou usar um controle de navegação; o clique foi bloqueado.");
-        clickElement(element);
+        if (isForbiddenControl(element)) throw new Error("ERRO 412 - A IA tentou usar um controle de navegação; o clique foi bloqueado.");
+        if (!clickElement(element, runId)) return false;
       }
-      else if (action.type === "fill") await fillElement(element || null, String(action.value || ""), runId);
-      else throw new Error(`Ação desconhecida: ${action.type}`);
+      else if (action.type === "fill") {
+        if (!await fillElement(element || null, String(action.value || ""), runId, actionPage)) return false;
+      }
+      else throw new Error(`ERRO 413 - Ação desconhecida: ${action.type}`);
       await delay(action.type === "click" ? TIMING.actionClick : TIMING.actionFill);
     }
     return true;
   }
 
   function resolveActionElement(id, actionPage) {
-    const exact = [...document.querySelectorAll("[data-duosolver-id]")]
-      .find((element) => element.dataset.duosolverId === id && isVisible(element));
-    if (exact) return exact;
+    const exact = currentElementsById.get(id);
+    if (exact?.isConnected && isVisible(exact)) return exact;
 
     const descriptor = actionPage?.elements?.find((item) => item.id === id);
     if (!descriptor) return null;
@@ -592,12 +805,12 @@
       .filter((candidate) => !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true")
       .filter((candidate) => !isForbiddenControl(candidate));
 
-    const expectedText = fold(descriptor.text);
-    const expectedAria = fold(descriptor.ariaLabel);
+    const expectedText = DuoSolverShared.answerIdentity(descriptor.text);
+    const expectedAria = DuoSolverShared.answerIdentity(descriptor.ariaLabel);
     const expectedDataTest = fold(descriptor.dataTest);
     const ranked = candidates.map((candidate) => {
-      const liveText = fold(accessibleElementText(candidate));
-      const liveAria = fold(candidate.getAttribute("aria-label"));
+      const liveText = DuoSolverShared.answerIdentity(accessibleElementText(candidate));
+      const liveAria = DuoSolverShared.answerIdentity(candidate.getAttribute("aria-label"));
       const liveDataTest = fold(`${candidate.getAttribute("data-test") || ""} ${candidate.getAttribute("data-testid") || ""}`);
       const textMatch = Boolean(expectedText) && liveText === expectedText;
       const ariaMatch = Boolean(expectedAria) && liveAria === expectedAria;
@@ -617,392 +830,242 @@
     return ranked[0]?.candidate || null;
   }
 
-  async function fillElement(element, value, runId) {
-    const referenceRect = element?.getBoundingClientRect() || null;
-    let target = element ? resolveDirectWritableTarget(element) : null;
-    if (!target && element) {
-      state.status = "Ativando a lacuna de escrita";
-      publish();
-      clickElement(element);
-      target = await waitFor(() =>
-        resolveDirectWritableTarget(element) ||
-        resolveDirectWritableTarget(document.activeElement) ||
-        resolveWritableTarget(element, referenceRect, true) ||
-        findGlobalWritableTarget(referenceRect), 900, runId, 25);
-    }
-    if (!target) {
-      state.status = "Procurando o campo com TAB";
-      publish();
-      target = await focusWritableByTab(element || document.querySelector("main") || document.body);
-    }
-    if (!target && element) target = resolveWritableTarget(element, referenceRect, true);
-    if (!target) target = findGlobalWritableTarget(referenceRect);
-    if (!target) {
-      const active = document.activeElement;
-      if (active && active !== document.body && active !== document.documentElement) {
-        active.focus();
-        if (writeBufferedValue(active, value)) return;
+  async function fillElement(element, value, runId, actionPage) {
+    const expectedKey = makeChallengeKey(actionPage);
+    const current = () => isCurrent(runId) && !isEvaluatedFeedbackScreen() && makeChallengeKey(snapshot()) === expectedKey;
+    return DuoSolverWriting.fill(value, {
+      current, delay,
+      resolve: () => {
+        if (element?.isConnected && isAnswerCandidateVisible(element) && DOM.isStrictWritableTarget(element)) return element;
+        const live = snapshot();
+        if (makeChallengeKey(live) !== expectedKey) return null;
+        const descriptor = live.writableElement;
+        return descriptor ? currentElementsById.get(descriptor.id) : null;
       }
-      throw new Error("O Duolingo não expôs o receptor de texto depois que a lacuna recebeu foco.");
-    }
-    target.focus();
-    let written = writeBufferedValue(target, value);
-    await delay(70);
-    if (!written || normalize(readWritableValue(target)) !== normalize(value)) {
-      written = await writeIncrementally(target, value);
-    }
-    if (!written || normalize(readWritableValue(target)) !== normalize(value)) {
-      throw new Error("Encontrei o campo, mas o Duolingo não aceitou o texto armazenado.");
-    }
-    target.dispatchEvent(new Event("change", { bubbles: true }));
-    target.blur?.();
-    await delay(25);
-    target.focus({ preventScroll: true });
-  }
-
-  function writeBufferedValue(target, value) {
-    if (!target || target === document.body || target === document.documentElement) return false;
-    target.focus({ preventScroll: true });
-    const beforeInput = new InputEvent("beforeinput", {
-      bubbles: true,
-      cancelable: true,
-      inputType: "insertFromPaste",
-      data: value
     });
-    target.dispatchEvent(beforeInput);
-
-    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-      target.select();
-      const prototype = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-      if (setter) setter.call(target, value);
-      else target.value = value;
-      target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: value }));
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      return normalize(target.value) === normalize(value);
-    }
-
-    if (target.isContentEditable || isSafeAriaTextboxTarget(target)) {
-      if (target.isContentEditable) selectElementContents(target);
-      const inserted = target.isContentEditable && document.execCommand?.("insertText", false, value);
-      if (!inserted) target.textContent = value;
-      target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: value }));
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      return normalize(target.textContent) === normalize(value);
-    }
-
-    if ("value" in target && typeof target.value === "string") {
-      target.value = value;
-      target.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste", data: value }));
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      return normalize(target.value) === normalize(value);
-    }
-    return false;
   }
 
-  async function writeIncrementally(target, value) {
-    if (!target) return false;
-    target.focus({ preventScroll: true });
-    if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
-      const prototype = target instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      const setter = Object.getOwnPropertyDescriptor(prototype, "value")?.set;
-      const setValue = (nextValue) => setter ? setter.call(target, nextValue) : (target.value = nextValue);
-      setValue("");
-      target.dispatchEvent(new InputEvent("input", {
-        bubbles: true, inputType: "deleteContentBackward", data: null
-      }));
-      let buffer = "";
-      for (const character of value) {
-        const keyboard = {
-          key: character, code: "", keyCode: character.charCodeAt(0), which: character.charCodeAt(0),
-          bubbles: true, cancelable: true
-        };
-        target.dispatchEvent(new KeyboardEvent("keydown", keyboard));
-        target.dispatchEvent(new InputEvent("beforeinput", {
-          bubbles: true, cancelable: true, inputType: "insertText", data: character
-        }));
-        buffer += character;
-        setValue(buffer);
-        target.dispatchEvent(new InputEvent("input", {
-          bubbles: true, inputType: "insertText", data: character
-        }));
-        target.dispatchEvent(new KeyboardEvent("keyup", keyboard));
-      }
-      target.dispatchEvent(new Event("change", { bubbles: true }));
-      await delay(70);
-      return normalize(target.value) === normalize(value);
-    }
-    if (target.isContentEditable) {
-      selectElementContents(target);
-      const inserted = document.execCommand?.("insertText", false, value);
-      if (!inserted) target.textContent = value;
-      target.dispatchEvent(new InputEvent("input", {
-        bubbles: true, inputType: "insertText", data: value
-      }));
-      await delay(70);
-      return normalize(target.textContent) === normalize(value);
-    }
-    return false;
-  }
-
-  function readWritableValue(target) {
-    if (!target) return "";
-    if (typeof target.value === "string") return target.value;
-    if (target.isContentEditable || isSafeAriaTextboxTarget(target)) return target.textContent || "";
-    return "";
-  }
-
-  function selectElementContents(element) {
-    const selection = window.getSelection?.();
-    if (!selection) return;
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    selection.removeAllRanges();
-    selection.addRange(range);
-  }
-
-  function isSafeAriaTextboxTarget(element) {
-    if (fold(element?.getAttribute?.("role")) !== "textbox") return false;
-    if (element.isContentEditable || ("value" in element && typeof element.value === "string")) return true;
-    return !normalize(element.textContent) && element.childElementCount === 0;
-  }
-
-  function findGlobalWritableTarget(referenceRect = null) {
-    const root = document.querySelector("main") || document.body;
-    const selector = [
-      TEXT_INPUT_SELECTOR,
-      "textarea",
-      "[role='textbox']",
-      "[contenteditable]:not([contenteditable='false'])",
-      "[data-test*='challenge'][data-test*='input'] input",
-      "[data-testid*='challenge'][data-testid*='input'] input"
-    ].join(", ");
-    const candidates = [...root.querySelectorAll(selector)]
-      .filter((candidate) => !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true")
-      .filter((candidate) => getComputedStyle(candidate).display !== "none" && getComputedStyle(candidate).visibility !== "hidden")
-      .map((candidate) => resolveDirectWritableTarget(candidate))
-      .filter(Boolean)
-      .filter((candidate, index, all) => all.indexOf(candidate) === index);
-    if (!candidates.length) return null;
-    if (!referenceRect) return candidates.find((candidate) => candidate.tabIndex >= 0) || candidates[0];
-    return candidates.sort((left, right) =>
-      distanceFromRect(referenceRect, left) - distanceFromRect(referenceRect, right))[0];
-  }
-
-  async function focusWritableByTab(referenceElement) {
-    const focusableSelector = [
-      TEXT_INPUT_SELECTOR,
-      "textarea",
-      "button",
-      "select",
-      "[href]",
-      "[tabindex]:not([tabindex='-1'])",
-      "[role='textbox']",
-      "[contenteditable]:not([contenteditable='false'])"
-    ].join(", ");
-    const focusable = [...document.querySelectorAll(focusableSelector)]
-      .filter((candidate, index, all) => all.indexOf(candidate) === index)
-      .filter((candidate) => !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true")
-      .filter((candidate) => getComputedStyle(candidate).display !== "none" && getComputedStyle(candidate).visibility !== "hidden")
-      .filter((candidate) => candidate.tabIndex >= 0);
-    if (!focusable.length) return null;
-
-    let start = focusable.indexOf(document.activeElement);
-    if (start < 0) {
-      start = focusable.findIndex((candidate) =>
-        Boolean(referenceElement?.compareDocumentPosition?.(candidate) & Node.DOCUMENT_POSITION_FOLLOWING)) - 1;
-    }
-    const attempts = Math.min(focusable.length, 18);
-    for (let offset = 1; offset <= attempts; offset += 1) {
-      const candidate = focusable[(start + offset + focusable.length) % focusable.length];
-      candidate.focus({ preventScroll: true });
-      await delay(TIMING.focusStep);
-      const active = document.activeElement;
-      if (!active) continue;
-      const direct = resolveDirectWritableTarget(active);
-      if (direct) return direct;
-    }
-    return null;
-  }
-
-  function findWritableElement(page) {
-    return page.elements.find((item) => item.writable && (item.tag === "input" || item.tag === "textarea"))
-      || page.elements.find((item) => item.writable)
-      || null;
-  }
+  function readWritableValue(target) { return DuoSolverWriting.read(target); }
 
   function isWritableElement(element) {
-    if (element.matches(`${TEXT_INPUT_SELECTOR}, textarea`)) return true;
-    if (element.isContentEditable || fold(element.getAttribute("role")) === "textbox") return true;
-    const dataTest = fold(`${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`);
-    if (dataTest.includes("challenge") && dataTest.includes("input")) return true;
-    return Boolean(element.querySelector?.(`${TEXT_INPUT_SELECTOR}, textarea, [role='textbox'], [contenteditable]:not([contenteditable='false'])`));
+    return DOM.isStrictWritableTarget(element);
   }
 
-  function resolveWritableTarget(element, referenceRect = null, allowGlobal = false) {
-    const direct = resolveDirectWritableTarget(element);
-    if (direct) return direct;
-    const nestedEditable = [...(element.querySelectorAll?.([
-      TEXT_INPUT_SELECTOR,
-      "textarea",
-      "[role='textbox']",
-      "[contenteditable]:not([contenteditable='false'])"
-    ].join(", ")) || [])]
-      .map((candidate) => resolveDirectWritableTarget(candidate))
-      .find(Boolean);
-    if (nestedEditable) return nestedEditable;
-
-    const nearbySelector = [
-      TEXT_INPUT_SELECTOR,
-      "textarea",
-      "[role='textbox']",
-      "[contenteditable]:not([contenteditable='false'])"
-    ].join(", ");
-    let ancestor = element.parentElement;
-    for (let level = 0; ancestor && ancestor !== document.body && level < 6; level += 1) {
-      const nearby = [...ancestor.querySelectorAll(nearbySelector)]
-        .filter((candidate) => !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true")
-        .map((candidate) => resolveDirectWritableTarget(candidate))
-        .filter(Boolean)
-        .filter((candidate, index, all) => all.indexOf(candidate) === index)
-        .sort((left, right) => distanceBetweenElements(element, left) - distanceBetweenElements(element, right));
-      if (nearby.length) return nearby[0];
-      ancestor = ancestor.parentElement;
-    }
-    if (allowGlobal) {
-      const active = document.activeElement;
-      const activeWritable = active?.getAttribute?.("aria-disabled") !== "true"
-        ? resolveDirectWritableTarget(active)
-        : null;
-      if (activeWritable) return activeWritable;
-
-      const origin = referenceRect || element.getBoundingClientRect();
-      const globalCandidates = [...(document.querySelector("main") || document.body).querySelectorAll(nearbySelector)]
-        .filter((candidate) => !candidate.disabled && candidate.getAttribute("aria-disabled") !== "true")
-        .map((candidate) => resolveDirectWritableTarget(candidate))
-        .filter(Boolean)
-        .filter((candidate, index, all) => all.indexOf(candidate) === index)
-        .sort((left, right) => distanceFromRect(origin, left) - distanceFromRect(origin, right));
-      if (globalCandidates.length && distanceFromRect(origin, globalCandidates[0]) < 500) return globalCandidates[0];
-    }
-    return null;
+  function resolveWritableTarget(element) {
+    return DOM.resolveDirectWritableTarget(element);
   }
 
   function resolveDirectWritableTarget(element) {
-    if (!element?.matches) return null;
-    if (element.matches(`${TEXT_INPUT_SELECTOR}, textarea`)) {
-      return element;
-    }
-    if ("value" in element && typeof element.value === "string") return element;
-    const nestedNative = element.querySelector?.(`${TEXT_INPUT_SELECTOR}, textarea`);
-    if (nestedNative) return nestedNative;
-    if (element.matches("[contenteditable]:not([contenteditable='false'])") || isSafeAriaTextboxTarget(element)) return element;
-    return null;
-  }
-
-  function distanceBetweenElements(left, right) {
-    const leftRect = left.getBoundingClientRect();
-    return distanceFromRect(leftRect, right);
-  }
-
-  function distanceFromRect(leftRect, right) {
-    const rightRect = right.getBoundingClientRect();
-    const leftX = leftRect.left + leftRect.width / 2;
-    const leftY = leftRect.top + leftRect.height / 2;
-    const rightX = rightRect.left + rightRect.width / 2;
-    const rightY = rightRect.top + rightRect.height / 2;
-    return Math.hypot(leftX - rightX, leftY - rightY);
+    return DOM.resolveDirectWritableTarget(element);
   }
 
   function writableContextForId(id) {
-    const element = [...document.querySelectorAll("[data-duosolver-id]")]
-      .find((candidate) => candidate.dataset.duosolverId === id);
+    const element = currentElementsById.get(id);
     const target = element ? (resolveWritableTarget(element) || element) : null;
     if (!target) return { before: "", after: "" };
 
+    // Only text that shares the field's editing row is fixed context. Stop at
+    // the exercise root: text in main usually contains the instruction and
+    // source sentence, and treating it as a prefix would make a full
+    // translation look like a cloze and duplicate the answer on the page.
+    const root = document.querySelector("main") || document.body;
+    const visibilityCache = new WeakMap();
     let parent = target.parentElement;
-    while (parent && parent !== document.body) {
-      try {
-        const beforeRange = document.createRange();
-        beforeRange.selectNodeContents(parent);
-        beforeRange.setEndBefore(target);
-        const afterRange = document.createRange();
-        afterRange.selectNodeContents(parent);
-        afterRange.setStartAfter(target);
-        const before = normalize(beforeRange.cloneContents().textContent);
-        const after = normalize(afterRange.cloneContents().textContent);
-        const contextLength = before.length + after.length;
-        if (/[\p{L}\p{N}]/u.test(`${before}${after}`) && contextLength <= 500) {
-          return { before, after };
-        }
-      } catch (_cause) {
-        // Continue procurando um ancestral que contenha a frase parcial.
-      }
+    while (parent && parent !== root && parent !== document.body) {
+      const context = renderedInlineContext(parent, target, visibilityCache);
+      if (context) return context;
       parent = parent.parentElement;
     }
-    return { before: "", after: "" };
+    const siblingContext = inlineContextFromRootSiblings(target, root, visibilityCache);
+    if (siblingContext) return siblingContext;
+    return { before: "", after: "", inline: false };
+  }
+
+  function inlineContextFromRootSiblings(target, root, visibilityCache) {
+    return renderedInlineContext(root, target, visibilityCache);
+  }
+
+  function renderedInlineContext(container, target, visibilityCache = new WeakMap()) {
+    if (!container || !target) return null;
+    const field = target.getBoundingClientRect();
+    const bounds = container.getBoundingClientRect();
+    const sides = { before: [], after: [] };
+    const excluded = 'input, textarea, button, script, style, noscript, [role="button"], [role="tooltip"], h1, h2, h3, [data-test="challenge-prompt"], [data-testid="challenge-prompt"]';
+    const visible = (element) => {
+      if (!element) return true;
+      if (visibilityCache.has(element)) return visibilityCache.get(element);
+      const style = getComputedStyle(element);
+      let hidden = element.hidden || style.display === 'none' || style.visibility === 'hidden' ||
+        style.visibility === 'collapse' || Number(style.opacity) === 0 || style.contentVisibility === 'hidden';
+      // A non-empty CSS clip is a normal visible viewport, not a hidden
+      // measurement node. Only zero-area clipping hides the whole subtree.
+      if (!hidden && style.clip && style.clip !== 'auto') {
+        const edges = style.clip.replace(/^rect\(|\)$/g, '').split(/[\s,]+/).map(Number.parseFloat);
+        hidden = edges.length === 4 && edges.every(Number.isFinite) &&
+          (edges[2] <= edges[0] || edges[1] <= edges[3]);
+      }
+      if (!hidden && style.clipPath && style.clipPath !== 'none') {
+        hidden = /^inset\(50%(?:\s+50%){0,3}(?:\s+round\s+[^)]+)?\)$/i.test(style.clipPath) || /^circle\(0(?:px|%)?(?:\s|\))/i.test(style.clipPath);
+      }
+      if (!hidden && (style.overflow === 'hidden' || style.overflow === 'clip')) {
+        const size = element.getBoundingClientRect();
+        hidden = size.width <= 1 || size.height <= 1;
+      }
+      const result = !hidden && visible(element.parentElement);
+      visibilityCache.set(element, result);
+      return result;
+    };
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          return node === target || node.matches(excluded) || isTranslationHint(node) || !visible(node)
+            ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_SKIP;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      const owner = node.parentElement;
+      if (!owner || target.contains(node) || owner.closest(excluded) || !visible(owner) || !normalize(node.textContent)) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rect = range.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.bottom < field.top - 12 || rect.top > field.bottom + 12) continue;
+      if (bounds.width > 0 && (rect.right < bounds.left || rect.left > bounds.right)) continue;
+      // Read rendered coordinates instead of DOM order: mirrors and flex
+      // layouts may put the visible prefix after the editable span in DOM.
+      const side = rect.right <= field.left + 2 ? 'before'
+        : rect.left >= field.right - 2 ? 'after' : '';
+      if (side) sides[side].push({ text: node.textContent, rect });
+    }
+    const join = (parts) => {
+      parts.sort((left, right) => Math.abs(left.rect.top - right.rect.top) > 8
+        ? left.rect.top - right.rect.top : left.rect.left - right.rect.left);
+      return normalize(parts.reduce((text, part, index) => {
+        const previous = parts[index - 1];
+        const gap = previous && part.rect.left - previous.rect.right > 1;
+        return text + (gap && !/\s$/.test(text) && !/^\s/.test(part.text) ? ' ' : '') + part.text;
+      }, ''));
+    };
+    const before = join(sides.before);
+    const after = join(sides.after);
+    if (!/[\p{L}\p{N}]/u.test(before + after) || before.length + after.length > 500) return null;
+    return { before, after, inline: true };
   }
 
   function pageFingerprint(page) {
     return page.elements
-      .map((item) => `${item.id}:${item.text}:${item.value || ""}:${item.pressed}:${item.selected}:${item.disabled}`)
+      .map((item) => `${item.kind}:${item.tag}:${item.role}:${item.text}:${item.pressed}:${item.selected}:${item.disabled}:${item.x}:${item.y}`)
       .sort()
       .join("|");
   }
 
   function makeChallengeKey(page) {
     const optionSignature = page?.exerciseType === "multiple_choice"
-      ? (page.multipleChoiceOptions || []).map((item) => fold(item.text)).sort()
+      ? (page.multipleChoiceOptions || []).map((item) => item.text.normalize("NFC")).sort()
       : [];
     const context = page?.writableElement?.context || {};
-    const value = fold(JSON.stringify({
-      type: page?.exerciseType || "unknown",
-      prompt: page?.challengePromptLines || [],
+    const promptSignature = page?.matchingPrompt
+      ? (page.challengePromptLines || []).filter((line) =>
+        /combine os pares|combina os pares|combine os cartoes|combina os cartoes|match the pairs|match the cards|pair the cards|match each pair/i.test(fold(line))
+      ).slice(0, 1)
+      : page?.challengePromptLines || [];
+    const value = JSON.stringify({
+      type: page?.matchingPrompt ? "matching" : page?.exerciseType || "unknown",
+      prompt: promptSignature,
       before: context.before || "",
       after: context.after || "",
-      options: optionSignature
-    }));
+      options: optionSignature,
+      matching: page?.matchingPrompt ? "matching" : [],
+      storyContext: page?.storyMode ? page.storyContext || "" : ""
+    });
     let hash = 2166136261;
     for (let index = 0; index < value.length; index += 1) {
       hash ^= value.charCodeAt(index);
       hash = Math.imul(hash, 16777619);
     }
-    return `v2-${(hash >>> 0).toString(16)}`;
+    return `v4-${(hash >>> 0).toString(16)}`;
   }
 
   function rememberCurrentChallenge(page) {
     const nextKey = makeChallengeKey(page);
-    if (nextKey !== state.currentChallengeKey) state.lastAttemptAnswer = "";
+    if (nextKey !== state.currentChallengeKey) {
+      state.solveFailureCount = 0;
+      state.automaticRecoveryCount = 0;
+      state.lastAttemptAnswer = "";
+      state.currentTargetLanguage = page.targetLanguage || "";
+    } else if (!state.currentTargetLanguage && page.targetLanguage) {
+      state.currentTargetLanguage = page.targetLanguage;
+    }
+    const stablePage = state.currentTargetLanguage && page.targetLanguage !== state.currentTargetLanguage
+      ? { ...page, targetLanguage: state.currentTargetLanguage }
+      : page;
     state.currentChallengeKey = nextKey;
-    state.currentChallengeLabel = page.challengePromptLines.join(" | ").slice(0, 500);
+    state.currentChallengeLabel = stablePage.challengePromptLines.join(" | ").slice(0, 500);
+    state.currentChallengeDescriptor = createLearningDescriptor(stablePage);
+    state.currentChallengePage = stablePage;
+    if (!isEvaluatedFeedbackScreen()) feedbackEvent = null;
+  }
+
+  function createLearningDescriptor(page) {
+    const context = page?.writableElement?.context || {};
+    const instruction = fold((page?.challengePromptLines || [])[0] || "");
+    const targetLanguage = page?.targetLanguage || DuoSolverShared.detectTargetLanguage(page?.challengePromptLines || page?.exercisePromptLines || []);
+    let direction = "unknown";
+    if (targetLanguage === "Portuguese" || /portugues|portuguese/.test(instruction)) direction = "to-pt";
+    else if (targetLanguage === "English" || /ingles|english/.test(instruction)) direction = "to-en";
+    return {
+      schemaVersion: 4,
+      exerciseType: page?.exerciseType || "general",
+      sourceSignature: normalize((page?.challengePromptLines || []).join(" | ")).normalize("NFC").slice(0, 1200),
+      contextSignature: normalize(`${context.before || ""} | ${context.after || ""} | ${page?.storyMode ? page.storyContext || "" : ""}`).normalize("NFC").slice(0, 7600),
+      direction
+    };
   }
 
   function selectIdentityLines(lines) {
     const instructionPatterns = [
       "escreva em", "translate", "traduza", "write in", "complete a traducao",
       "complete the translation", "complete a frase", "complete o espaco vazio",
+      "complete the next phrase", "complete the next sentence", "complete a proxima frase", "complete a frase seguinte",
       "escreva a palavra que falta", "write the missing word", "escribe la palabra que falta",
       "selecione", "select the", "choose the option", "choose the word",
       "escolha a opcao", "escolha a palavra", "what comes next", "what happens next",
-      "o que vem depois", "o que acontece depois"
+      "o que vem depois", "o que acontece depois", "wants to look at", "would like to look at",
+      "what is looking at", "want to see", "wants to see", "quer ver", "quer olhar para"
     ];
     const instructionIndex = lines.findIndex((line) =>
       instructionPatterns.some((pattern) => fold(line).includes(fold(pattern))));
     if (instructionIndex >= 0) {
-      return lines.slice(instructionIndex, Math.min(instructionIndex + 2, lines.length));
+      const instruction = lines[instructionIndex];
+      const storyQuestion = [
+        "what comes next", "what happens next", "wants to look at", "would like to look at",
+        "what is looking at", "wants to see", "want to see", "quer ver", "quer olhar para"
+      ].some((pattern) => fold(instruction).includes(fold(pattern)));
+      return storyQuestion ? [instruction] : lines.slice(instructionIndex, instructionIndex + 2);
     }
     return lines.slice(0, 6);
   }
 
-  async function getLearningRecord(key) {
-    if (!key) return { answer: "", rejectedAnswers: [], mistakeCount: 0 };
-    const { duolingoCorrections = {} } = await chrome.storage.local.get({ duolingoCorrections: {} });
-    const record = duolingoCorrections[key] || {};
-    return {
-      answer: record.answer || "",
-      rejectedAnswers: Array.isArray(record.rejectedAnswers) ? record.rejectedAnswers : [],
-      mistakeCount: Number(record.mistakeCount) || 0
-    };
+  function selectPhraseBankLines(lines) {
+    const instructionPatterns = [
+      "complete the next phrase", "complete the next sentence", "complete a proxima frase",
+      "complete a frase seguinte", "complete a proxima sentenca"
+    ];
+    const index = (lines || []).findIndex((line) =>
+      instructionPatterns.some((pattern) => fold(line).includes(fold(pattern))));
+    if (index < 0) return (lines || []).slice(0, 6);
+    // A phrase-bank prompt may wrap across two or three visual text rows.
+    // Keep the rows after the instruction; token labels were already removed
+    // from exercisePromptLines.
+    return lines.slice(index, index + 5);
+  }
+
+  async function getLearningRecord(key, page = null) {
+    const response = await chrome.runtime.sendMessage({ type: MESSAGES.lookup, key, descriptor: createLearningDescriptor(page || {}) });
+    if (!response?.ok) throw new Error(response?.error || 'Não foi possível consultar a memória local.');
+    return response.result;
   }
 
   function summarizeActions(actions, page) {
@@ -1015,114 +1078,50 @@
   }
 
   function isRejectedAnswer(answer, rejectedAnswers) {
-    const candidate = fold(answer).replace(/[^\p{L}\p{N}']+/gu, " ").trim();
-    return Boolean(candidate) && (rejectedAnswers || []).some((rejected) =>
-      fold(rejected).replace(/[^\p{L}\p{N}']+/gu, " ").trim() === candidate);
+    const candidate = DuoSolverShared.answerIdentity(answer);
+    return Boolean(candidate) && (rejectedAnswers || []).some((value) => DuoSolverShared.answerIdentity(value) === candidate);
+  }
+
+  async function learnVisibleFeedback() {
+    const feedback = readFeedback();
+    if (!state.currentChallengeKey || feedback.outcome === 'unknown') return null;
+    if (!feedbackEvent) {
+      feedbackEvent = {
+        key: state.currentChallengeKey, descriptor: state.currentChallengeDescriptor,
+        challenge: state.currentChallengeLabel, attempted: state.lastAttemptAnswer,
+        ...feedback, eventId: instanceId + ':' + (++feedbackSerial)
+      };
+    }
+    const event = feedbackEvent;
+    if (state.lastProcessedFeedbackSignature === event.eventId) return event;
+    const response = await chrome.runtime.sendMessage({ type: MESSAGES.learn, event });
+    if (!response?.ok) throw new Error(response?.error || 'Não foi possível guardar o resultado local.');
+    state.lastProcessedFeedbackSignature = event.eventId;
+    return event;
   }
 
   async function learnFromFeedback() {
-    if (!state.currentChallengeKey) return false;
-    const root = document.querySelector("main") || document.body;
-    const lines = (root.innerText || "").split(/\n+/).map(normalize).filter(Boolean);
-    const markers = ["resposta correta", "correct answer", "respuesta correcta"];
-    const markerIndex = lines.findIndex((line) => markers.some((marker) => fold(line).startsWith(marker)));
-    if (markerIndex < 0) return false;
-
-    const markerLine = lines[markerIndex];
-    const inlineAnswer = markerLine.includes(":") ? normalize(markerLine.slice(markerLine.indexOf(":") + 1)) : "";
-    const ignored = ["like", "dislike", "reportar", "report", "continuar", "continue"];
-    const followingAnswer = lines.slice(markerIndex + 1)
-      .find((line) => !ignored.some((item) => fold(line) === item));
-    const answer = inlineAnswer || followingAnswer || "";
-    if (!answer || answer.length > 500) return false;
-
-    const signature = `${state.currentChallengeKey}|${fold(answer)}`;
-    if (state.lastProcessedFeedbackSignature === signature) return true;
-    state.lastProcessedFeedbackSignature = signature;
-
-    const { duolingoCorrections = {} } = await chrome.storage.local.get({ duolingoCorrections: {} });
-    const previous = duolingoCorrections[state.currentChallengeKey] || {};
-    const rejectedAnswers = Array.isArray(previous.rejectedAnswers) ? [...previous.rejectedAnswers] : [];
-    if (state.lastAttemptAnswer && fold(state.lastAttemptAnswer) !== fold(answer) &&
-        !isRejectedAnswer(state.lastAttemptAnswer, rejectedAnswers)) {
-      rejectedAnswers.push(state.lastAttemptAnswer);
-    }
-    duolingoCorrections[state.currentChallengeKey] = {
-      answer,
-      challenge: state.currentChallengeLabel,
-      rejectedAnswers: rejectedAnswers.slice(-12),
-      mistakeCount: (Number(previous.mistakeCount) || 0) + 1,
-      updatedAt: Date.now()
-    };
-    const entries = Object.entries(duolingoCorrections)
-      .sort((left, right) => right[1].updatedAt - left[1].updatedAt)
-      .slice(0, 300);
-    await chrome.storage.local.set({ duolingoCorrections: Object.fromEntries(entries) });
-    if (state.lastCorrectionSignature === signature) state.repeatedCorrectionCount += 1;
-    else {
-      state.lastCorrectionSignature = signature;
-      state.repeatedCorrectionCount = 1;
-    }
-    state.consecutiveErrors += 1;
-    return true;
+    if (readFeedback().outcome !== 'incorrect') return false;
+    return Boolean(await learnVisibleFeedback());
   }
 
   async function learnFromSuccessfulFeedback() {
-    if (!state.currentChallengeKey || !state.lastAttemptAnswer) return false;
-    const root = document.querySelector("main") || document.body;
-    const text = fold(root.innerText || "");
-    const lines = (root.innerText || "").split(/\n+/).map((line) =>
-      fold(line).replace(/[^\p{L}\p{N} ]+/gu, "").trim()).filter(Boolean);
-    const wrongMarkers = [
-      "resposta correta", "correct answer", "respuesta correcta",
-      "resposta incorreta", "incorrect answer"
-    ];
-    if (wrongMarkers.some((marker) => text.includes(fold(marker)))) return false;
-    const exactSuccessMarkers = new Set([
-      "excelente", "correct", "correto", "correta", "muito bem", "great job",
-      "awesome", "perfect", "perfeito", "bien hecho", "excelente trabajo"
-    ].map(fold));
-    const successMetadata = [...root.querySelectorAll("[data-test], [data-testid]")].some((element) => {
-      const metadata = fold(`${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`);
-      return ["correct", "success", "positive-feedback"].some((token) => metadata.includes(token));
-    });
-    if (!successMetadata && !lines.some((line) => exactSuccessMarkers.has(line))) return false;
-
-    const answer = normalize(state.lastAttemptAnswer);
-    if (!answer || answer.length > 500) return false;
-    const signature = `success|${state.currentChallengeKey}|${fold(answer)}`;
-    if (state.lastProcessedFeedbackSignature === signature) return true;
-    state.lastProcessedFeedbackSignature = signature;
-
-    const { duolingoCorrections = {} } = await chrome.storage.local.get({ duolingoCorrections: {} });
-    const previous = duolingoCorrections[state.currentChallengeKey] || {};
-    const rejectedAnswers = (Array.isArray(previous.rejectedAnswers) ? previous.rejectedAnswers : [])
-      .filter((rejected) => !isRejectedAnswer(answer, [rejected]));
-    duolingoCorrections[state.currentChallengeKey] = {
-      answer,
-      challenge: state.currentChallengeLabel,
-      rejectedAnswers: rejectedAnswers.slice(-12),
-      mistakeCount: Number(previous.mistakeCount) || 0,
-      updatedAt: Date.now()
-    };
-    const entries = Object.entries(duolingoCorrections)
-      .sort((left, right) => right[1].updatedAt - left[1].updatedAt)
-      .slice(0, 300);
-    await chrome.storage.local.set({ duolingoCorrections: Object.fromEntries(entries) });
-    return true;
+    if (readFeedback().outcome !== 'correct') return false;
+    return Boolean(await learnVisibleFeedback());
   }
 
   function captureManualAnswer() {
+    if (isEvaluatedFeedbackScreen() && state.lastAttemptAnswer) return state.lastAttemptAnswer;
     const page = snapshot();
     if (!state.currentChallengeKey && page.exerciseType !== "general") rememberCurrentChallenge(page);
     const rawTextAnswer = captureWritableAnswer();
-    const textAnswer = rawTextAnswer ? completeCapturedTextAnswer(page, rawTextAnswer) : "";
+    const textAnswer = rawTextAnswer ? completeCapturedTextAnswer(state.currentChallengePage || page, rawTextAnswer) : "";
     const wordBankAnswer = textAnswer ? "" : captureSelectedWordBankAnswer();
     const choiceAnswer = textAnswer || wordBankAnswer
       ? ""
       : (page.multipleChoiceOptions || []).filter((option) => option.selected).map((option) => option.text).join(" ");
     const answer = textAnswer || wordBankAnswer || choiceAnswer;
-    if (answer) state.lastAttemptAnswer = answer;
+    state.lastAttemptAnswer = answer;
     return answer;
   }
 
@@ -1134,7 +1133,7 @@
     const normalizedField = fold(fieldValue);
     if ((!before || normalizedField.startsWith(fold(before))) &&
         (!after || normalizedField.endsWith(fold(after)))) return fieldValue;
-    return normalize(`${before} ${fieldValue} ${after}`)
+    return normalize(`${before && !normalizedField.startsWith(fold(before)) ? before : ""} ${fieldValue} ${after && !normalizedField.endsWith(fold(after)) ? after : ""}`)
       .replace(/\s+([,.!?;:])/g, "$1");
   }
 
@@ -1143,11 +1142,10 @@
     const candidates = [...root.querySelectorAll([
       TEXT_INPUT_SELECTOR,
       "textarea",
-      "[role='textbox']",
       "[contenteditable]:not([contenteditable='false'])"
     ].join(", "))]
       .filter((element, index, all) => all.indexOf(element) === index)
-      .filter((element) => getComputedStyle(element).display !== "none" && getComputedStyle(element).visibility !== "hidden");
+      .filter((element) => DOM.isStrictWritableTarget(element) && isAnswerCandidateVisible(element));
     const values = candidates.map((element) => normalize(
       typeof element.value === "string" ? element.value : element.textContent
     )).filter((value) => value && value.length <= 500);
@@ -1170,7 +1168,7 @@
           x: rect.left,
           y: rect.top,
           explicitlySelected: ["true", "selected", "checked", "pressed", "active"].includes(
-            fold(`${element.getAttribute("aria-selected") || ""} ${element.getAttribute("aria-checked") || ""} ${element.getAttribute("aria-pressed") || ""} ${element.getAttribute("data-state") || ""}`)
+            ["aria-selected", "aria-checked", "aria-pressed", "data-state"].map((name) => fold(element.getAttribute(name))).find((value) => ["true", "selected", "checked", "pressed", "active"].includes(value))
           )
         };
       })
@@ -1192,7 +1190,7 @@
         splitIndex = index;
       }
     }
-    const selected = splitIndex > 0 ? rows.slice(0, splitIndex) : rows;
+    const selected = splitIndex > 0 ? rows.slice(0, splitIndex) : [];
     return orderVisualTokens(selected).map((item) => item.text).join(" ");
   }
 
@@ -1201,15 +1199,6 @@
       const rowDifference = left.y - right.y;
       return Math.abs(rowDifference) <= 18 ? left.x - right.x : rowDifference;
     });
-  }
-
-  function stopRepeatedCorrectionLoop(learned) {
-    if (!learned) return;
-    if (state.repeatedCorrectionCount >= 12) {
-      state.repeatedCorrectionCount = 0;
-      state.consecutiveErrors = 0;
-      throw new Error("A mesma correção oficial falhou doze vezes neste exercício. Há uma incompatibilidade técnica na interação; revise a resposta e pressione Continuar.");
-    }
   }
 
   function screenSignature() {
@@ -1223,25 +1212,56 @@
   }
 
   async function passThroughContinue(button, runId) {
+    if (!isCurrent(runId)) return;
+    if (isCommercialScreen()) throw new Error('ERRO 414 - Feche a tela de assinatura manualmente.');
     captureManualAnswer();
-    const learnedSuccessfulAnswer = await learnFromSuccessfulFeedback();
-    const learned = await learnFromFeedback();
-    stopRepeatedCorrectionLoop(learned);
+    const event = await learnVisibleFeedback();
+    if (!isCurrent(runId)) return;
+    if (event && event.eventId !== state.countedFeedback) {
+      if (!state.pendingSkip) {
+        state.completed += 1;
+        if (event.outcome === 'correct') state.correct += 1;
+      }
+      state.countedFeedback = event.eventId;
+      if (event.outcome === 'incorrect' && !state.pendingSkip) {
+        state.pendingSkip = false;
+        fail('ERRO 417 - O Duolingo rejeitou a resposta. A automação pausou para preservar suas vidas; confira a correção antes de continuar.');
+        return;
+      }
+    }
+    state.pendingSkip = false;
     captureStoryNarrative();
-    state.status = learned
-      ? "Correção do Duolingo aprendida"
-      : (learnedSuccessfulAnswer ? "Resposta correta aprendida; avançando" : "Avançando pela narrativa");
+    state.status = event ? 'Resultado aprendido; avançando' : 'Avançando pela narrativa';
     publish();
     const previousScreen = screenSignature();
-    clickElement(button);
-    state.lastProcessedFeedbackSignature = "";
+    if (!clickProgressButton(button, runId)) {
+      throw new Error('ERRO 415 - O botão Continuar apareceu, mas não aceitou o clique automático.');
+    }
     await waitForScreenChange(previousScreen, runId);
   }
 
-  function clickElement(element) {
+  function clickElement(element, runId) {
+    if (!isCurrent(runId) || !element?.isConnected || !isVisible(element) || element.disabled || element.getAttribute("aria-disabled") === "true") return false;
     element.scrollIntoView({ block: "center", inline: "center" });
     element.focus({ preventScroll: true });
     element.click();
+    return true;
+  }
+
+  function clickCapabilityButton(element, runId) {
+    if (!isCurrent(runId) || !element?.isConnected || !isVisible(element) || element.disabled) return false;
+    element.scrollIntoView({ block: "center", inline: "center" });
+    element.focus({ preventScroll: true });
+    element.click();
+    return true;
+  }
+
+  function clickProgressButton(element, runId) {
+    if (!isCurrent(runId) || !element?.isConnected || !isVisible(element) || element.disabled || element.matches(':disabled')) return false;
+    element.scrollIntoView({ block: "center", inline: "center" });
+    element.focus({ preventScroll: true });
+    element.click();
+    return true;
   }
 
   function findProgressButton(kind) {
@@ -1254,17 +1274,38 @@
     const candidates = [...document.querySelectorAll([
       "button", "[role='button']", "[tabindex='0']",
       "[data-test*='continue']", "[data-testid*='continue']",
-      "[data-test*='check']", "[data-testid*='check']"
+      "[data-test*='check']", "[data-testid*='check']",
+      "[data-test*='player-next']", "[data-testid*='player-next']"
     ].join(", "))]
       .filter((candidate, index, all) => all.indexOf(candidate) === index)
-      .filter(isVisible);
+      .filter(isVisible)
+      .filter((candidate) => !candidate.closest([
+        "[data-test*='tap-token']", "[data-testid*='tap-token']",
+        "[data-test*='word-bank']", "[data-testid*='word-bank']",
+        "[data-test*='challenge-choice']", "[data-testid*='challenge-choice']",
+        "[data-test*='match-card']", "[data-testid*='match-card']",
+        "[role='radio']", "[role='option']", "[role='checkbox']"
+      ].join(', ')))
+      .sort((left, right) => {
+        const priority = (element) => /player-next|player-check|player-continue/.test(
+          `${element.getAttribute('data-test') || ''} ${element.getAttribute('data-testid') || ''}`) ? 1 : 0;
+        return priority(right) - priority(left);
+      });
     return candidates.find((button) => {
-      if (button.disabled || button.getAttribute("aria-disabled") === "true") return false;
-      const label = fold(`${button.innerText || button.textContent} ${button.getAttribute("aria-label") || ""}`);
+      // Duolingo sometimes leaves aria-disabled="true" on a live progress
+      // button while it is transitioning between answer and feedback. The
+      // native disabled property is the reliable click gate here.
+      if (button.disabled || button.matches(':disabled') || isForbiddenControl(button)) return false;
+      const labels = [button.innerText, button.textContent, button.getAttribute("aria-label"), button.getAttribute("title")]
+        .filter(Boolean).map((value) => fold(value.replace(/[\u200B-\u200D\uFEFF]/g, '')));
       const metadata = fold(`${button.getAttribute("data-test") || ""} ${button.getAttribute("data-testid") || ""}`);
-      const labelMatch = words.some((word) => label === fold(word) || label.startsWith(`${fold(word)} `));
+      const matchesLabel = (list) => labels.some((label) => list.some((word) => label === fold(word) || label.startsWith(fold(word) + ' ')));
+      const checkLabel = matchesLabel(checkWords);
+      const continueLabel = matchesLabel(continueWords);
+      if (checkLabel || continueLabel) return kind === 'check' ? checkLabel : continueLabel;
+      const labelMatch = matchesLabel(words);
       const metadataMatch = kind === "check"
-        ? ["check", "submit", "verify"].some((token) => metadata.includes(token))
+        ? ["check", "submit", "verify", "player-next"].some((token) => metadata.includes(token))
         : ["continue", "next", "done"].some((token) => metadata.includes(token));
       return labelMatch || metadataMatch;
     });
@@ -1284,6 +1325,7 @@
     const audioPhrases = [
       "ouca e toque", "ouca e selecione", "toque no que ouvir", "selecione o som correto",
       "qual som voce ouviu", "digite o que voce ouve", "escreva o que voce ouve",
+      "forme a frase que voce ouvir", "form a sentence you hear", "build the sentence you hear",
       "listen and tap", "listen and select", "tap what you hear", "select the correct sound",
       "what do you hear", "type what you hear"
     ];
@@ -1291,12 +1333,48 @@
       "fale esta frase", "pronuncie esta frase", "leia em voz alta", "vamos falar",
       "speak this sentence", "say this sentence", "read aloud", "lets speak", "let's speak"
     ];
-    if (audioPhrases.some((phrase) => instruction.includes(fold(phrase)))) return "audio";
+    if (audioPhrases.some((phrase) => instruction.includes(fold(phrase)))) {
+      const page = snapshot();
+      if (page.audioWordBankPrompt && page.exerciseType === 'word_bank' &&
+          (page.wordBankTokens.length || findProgressButton('check'))) return "";
+      return "audio";
+    }
     if (speechPhrases.some((phrase) => instruction.includes(fold(phrase)))) return "speech";
+    if (isAudioMatchingExercise(root, instruction)) return "audio";
     return "";
   }
 
+  function isAudioMatchingExercise(root, instruction) {
+    const matchingPrompt = /combine os pares|combina os pares|combine os cartoes|combina os cartoes|match the pairs|match the cards|pair the cards|match each pair/i.test(instruction);
+    if (!matchingPrompt) return false;
+
+    const capabilityButton = visibleButtons().some((candidate) => {
+      const label = fold(`${candidate.innerText || candidate.textContent} ${candidate.getAttribute("aria-label") || ""}`);
+      return ["nao posso ouvir", "nao consigo ouvir", "cant listen", "can't listen", "cannot listen"]
+        .some((phrase) => label.includes(fold(phrase)));
+    });
+    if (!capabilityButton) return false;
+
+    const cards = [...root.querySelectorAll("button, [role='button']")]
+      .filter(isVisible)
+      .filter((candidate) => {
+        const text = normalize(candidate.innerText || candidate.textContent);
+        const metadata = fold(`${candidate.getAttribute("data-test") || ""} ${candidate.getAttribute("data-testid") || ""}`);
+        return /match|pair|card/.test(metadata) || /^\d/.test(text);
+      });
+    const audioCards = cards.filter((candidate) => {
+      const text = normalize(candidate.innerText || candidate.textContent).replace(/^\d+\s*/, "");
+      const metadata = fold(`${candidate.getAttribute("data-test") || ""} ${candidate.getAttribute("data-testid") || ""} ${candidate.getAttribute("aria-label") || ""}`);
+      return !/[\p{L}\p{N}]/u.test(text) || /audio|sound|listen|ouvir|play/.test(metadata) || Boolean(candidate.querySelector("audio, [data-test*='audio'], [data-testid*='audio']"));
+    });
+    const textCards = cards.filter((candidate) => /[\p{L}]/u.test(normalize(candidate.innerText || candidate.textContent).replace(/^\d+\s*/, "")));
+    return audioCards.length >= 2 && textCards.length >= 2;
+  }
+
   async function handleAudioOrSpeech(detectedMode = "", runId = null, waitForCapability = false) {
+    // A readable bank is solved from text even if the page also offers a
+    // can't-listen button. The heading alone does not require skipping it.
+    if (!detectedMode && snapshot().exerciseType === 'word_bank') return null;
     const roots = [
       "cant listen", "can't listen", "cannot listen", "nao consigo ouvir", "sem audio",
       "nao posso ouvir", "nao quero ouvir",
@@ -1304,8 +1382,8 @@
       "nao posso falar", "nao quero falar"
     ];
     const findCapabilityButton = (requireEnabled = true) => visibleButtons().find((candidate) => {
-      if (requireEnabled && (candidate.disabled || candidate.getAttribute("aria-disabled") === "true")) return false;
-      const label = fold(`${candidate.innerText} ${candidate.getAttribute("aria-label") || ""}`);
+      if (requireEnabled && candidate.disabled) return false;
+      const label = fold(`${candidate.innerText || candidate.textContent || ""} ${candidate.getAttribute("aria-label") || ""} ${candidate.getAttribute("title") || ""}`);
       return roots.some((text) => label.includes(fold(text)));
     });
     let button = findCapabilityButton(true);
@@ -1314,10 +1392,10 @@
         ? "Aguardando liberação do botão de voz"
         : "Aguardando liberação do botão de áudio";
       publish();
-      button = await waitFor(() => findCapabilityButton(true), 1800, runId, 40);
+      button = await waitFor(() => findCapabilityButton(true), 5000, runId, 40);
     }
-    if (button) {
-      clickElement(button);
+    if (!isCurrent(runId)) return null;
+    if (button && clickCapabilityButton(button, runId)) {
       return { kind: "disable" };
     }
     if (!detectedMode) return null;
@@ -1331,17 +1409,18 @@
         ["challenge-skip", "skip-challenge", "player-skip"].some((token) => metadata.includes(token));
     });
     if (!skipButton) return null;
-    clickElement(skipButton);
+    clickElement(skipButton, runId);
     return { kind: "skip" };
   }
 
   async function applyNonTextualHandling(handled, previousScreen, runId) {
-    if (!handled) return false;
+    if (!isCurrent(runId) || !handled) return false;
     state.pendingSkip = true;
     if (handled.kind === "skip") {
       state.status = "Pulando exercício de áudio/voz";
       publish();
       await waitForScreenChange(previousScreen, runId);
+      if (!isCurrent(runId)) return false;
       state.phase = "answer";
       return true;
     }
@@ -1349,12 +1428,15 @@
       state.status = "Desativando áudio/voz";
       publish();
       await delay(TIMING.afterDialog);
-      await confirmDialogIfNeeded();
+      if (!isCurrent(runId)) return false;
+      await confirmDialogIfNeeded(runId);
+      if (!isCurrent(runId)) return false;
       const outcome = await waitFor(() => {
         if (findProgressButton("continue")) return "continue";
         if (screenSignature() !== previousScreen) return "changed";
         return null;
       }, 1800, runId, TIMING.progressPoll);
+      if (!isCurrent(runId)) return false;
       state.phase = outcome === "continue" ? "advance" : "answer";
       state.status = outcome === "continue" ? "Aguardando continuar" : "Áudio/voz desativado; relendo a tela";
       publish();
@@ -1364,32 +1446,7 @@
     return false;
   }
 
-  function isEnglishToPortugueseChallenge(page) {
-    const text = fold(`${page.challengePromptLines?.join(" ") || ""} ${page.pageText || ""}`);
-    return [
-      "escreva em portugues", "traduza para portugues", "traduzir para portugues",
-      "write in portuguese", "translate to portuguese"
-    ].some((phrase) => text.includes(fold(phrase)));
-  }
-
-  async function switchToWordBankIfAvailable() {
-    const labels = [
-      "usar banco de palavras", "use word bank", "mudar para o banco de palavras",
-      "alternar para banco de palavras", "switch to word bank", "use word tiles",
-      "usar palavras", "usar blocos de palavras"
-    ];
-    const toggle = visibleButtons().find((button) => {
-      if (button.disabled || button.getAttribute("aria-disabled") === "true") return false;
-      const label = fold(`${button.innerText || button.textContent} ${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""}`);
-      return labels.some((candidate) => label.includes(fold(candidate)));
-    });
-    if (!toggle) return false;
-    clickElement(toggle);
-    await delay(TIMING.afterToggle);
-    return true;
-  }
-
-  async function confirmDialogIfNeeded() {
+  async function confirmDialogIfNeeded(runId) {
     const words = ["turn off", "desativar", "disable", "confirmar", "ok"];
     const dialog = document.querySelector("[role='dialog']");
     if (!dialog) return;
@@ -1398,7 +1455,7 @@
       const label = fold(`${candidate.innerText} ${candidate.getAttribute("aria-label") || ""}`);
       return words.some((word) => label.includes(fold(word)));
     });
-    if (button) clickElement(button);
+    if (button) clickElement(button, runId);
   }
 
   function visibleButtons() {
@@ -1407,9 +1464,11 @@
 
   function accessibleElementText(element) {
     if (!element) return "";
-    const direct = normalize(element.innerText || element.textContent);
+    const numbered = numberedChoice(element);
+    if (numbered) return numbered;
+    const direct = decodeHtmlEntities(normalize(element.innerText || element.textContent));
     if (direct) return direct;
-    const aria = normalize(element.getAttribute?.("aria-label"));
+    const aria = decodeHtmlEntities(normalize(element.getAttribute?.("aria-label")));
     if (aria) return aria;
 
     const labelledBy = normalize(element.getAttribute?.("aria-labelledby"));
@@ -1437,7 +1496,6 @@
         if (nearby && nearby.length <= 180) return nearby;
       }
     }
-    if (element.matches?.(TEXT_INPUT_SELECTOR)) return normalize(element.value);
     return "";
   }
 
@@ -1480,6 +1538,7 @@
   }
 
   function isModelCandidate(element) {
+    if (DOM.isSensitiveInput(element) || isTranslationHint(element)) return false;
     if (isWritableElement(element)) return true;
     const label = accessibleElementText(element);
     if (!label || isForbiddenControl(element)) return false;
@@ -1487,15 +1546,32 @@
     return !progress.some((word) => fold(label) === fold(word));
   }
 
+  function numberedChoice(element) {
+    if (isTranslationHint(element) || DOM.isStrictWritableTarget(element)) return null;
+    if (!element.matches?.('button, [role="button"], [role="radio"], [role="option"], [tabindex]')) return null;
+    const badge = [...element.querySelectorAll('span, div, kbd')].find((node) =>
+      node.children.length === 0 && /^[1-8]$/.test(normalize(node.textContent)));
+    if (!badge) return null;
+    const text = normalize(element.textContent);
+    const number = normalize(badge.textContent);
+    if (!text.startsWith(number)) return null;
+    const answer = normalize(text.slice(number.length));
+    return answer && answer.length <= 200 ? answer : null;
+  }
+
   function isChoiceElement(element) {
+    if (DOM.isStrictWritableTarget(element)) return false;
+    const tokenMetadata = `${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`;
+    if (/tap-token|word-bank-token/.test(tokenMetadata)) return false;
     const role = fold(element.getAttribute("role"));
     const type = fold(element.getAttribute("type"));
     const dataTest = fold(`${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`);
     const label = normalize(element.innerText || element.textContent);
+    const nearbyLabel = nearbyChoiceLabel(element);
     return role === "radio" || role === "checkbox" || role === "option" ||
       type === "radio" || type === "checkbox" || dataTest.includes("challenge-choice") ||
       dataTest.includes("stories-choice") || dataTest.includes("story-choice") ||
-      /^\d+\s+\S/.test(label) || Boolean(nearbyChoiceLabel(element));
+      /^\d+\s+\S/.test(label) || Boolean(numberedChoice(element)) || Boolean(nearbyLabel);
   }
 
   function isAudioElementDescriptor(item) {
@@ -1506,6 +1582,7 @@
   }
 
   function isForbiddenControl(element) {
+    if (isTranslationHint(element)) return true;
     const visibleLabel = fold(element.innerText || element.textContent);
     const metadata = fold(`${element.getAttribute("aria-label") || ""} ${element.getAttribute("title") || ""} ${element.getAttribute("data-test") || ""} ${element.getAttribute("data-testid") || ""}`);
     const navigationPhrases = [
@@ -1575,7 +1652,7 @@
     return commercialMetadata || phraseHits >= 2;
   }
 
-  async function recoverExitDialog() {
+  async function recoverExitDialog(runId) {
     const dialog = document.querySelector("[role='dialog']") || document.body;
     const text = fold(dialog.innerText || "");
     const isExitWarning = text.includes("perder o seu progresso") || text.includes("lose your progress") || text.includes("perderas tu progreso");
@@ -1587,12 +1664,12 @@
         const safeLabels = ["aprenda mais", "continuar aprendendo", "keep learning", "stay", "cancelar", "cancel"];
         return safeLabels.some((safe) => label.includes(fold(safe)));
       });
-    if (!safeButton) throw new Error("Encontrei o aviso de saída, mas não o botão seguro para voltar à lição.");
-    clickElement(safeButton);
+    if (!safeButton) throw new Error("ERRO 416 - Encontrei o aviso de saída, mas não o botão seguro para voltar à lição.");
+    clickElement(safeButton, runId);
     return true;
   }
 
-  function finishSessionIfNeeded() {
+  function finishSessionIfNeeded(runId) {
     const root = document.querySelector("main") || document.body;
     const pageText = fold(root.innerText || "");
     const completionPhrases = [
@@ -1608,9 +1685,40 @@
     if (!completionMetadata && !completionPhrases.some((phrase) => pageText.includes(fold(phrase)))) return false;
 
     const finalContinue = findProgressButton("continue");
-    if (finalContinue) clickElement(finalContinue);
+    if (finalContinue) clickProgressButton(finalContinue, runId);
     stop("Sessão concluída");
     return true;
+  }
+
+  function isTranslationHint(element) {
+    return Boolean(element.closest?.([
+      '[role="tooltip"]', '[data-test*="hint-token"]', '[data-testid*="hint-token"]',
+      '[data-test="hint-sentence"]', '[data-testid="hint-sentence"]',
+      '[data-test*="word-tooltip"]', '[data-testid*="word-tooltip"]',
+      '[data-test*="translation-tooltip"]', '[data-testid*="translation-tooltip"]',
+      '[data-test*="dictionary"]', '[data-testid*="dictionary"]',
+      '[data-test*="translate-prompt"]', '[data-testid*="translate-prompt"]'
+    ].join(', ')));
+  }
+
+  function isAnswerCandidateVisible(element) {
+    if (isVisible(element)) return true;
+    if (!DOM.isStrictWritableTarget(element)) return false;
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    if (rect.height <= 2 || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    if (rect.width > 0) return true;
+    // An empty inline editing host has a rendered line box but zero width.
+    // Do not confuse it with hidden 0x0 textarea buffers used by the page.
+    if (rect.width !== 0 || !DOM.isContentEditableControl(element) || !element.hasAttribute('contenteditable') || !element.getClientRects().length) return false;
+    let visibleParent = false;
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const parentStyle = getComputedStyle(parent);
+      if (parentStyle.display === 'none' || parentStyle.visibility === 'hidden' || Number(parentStyle.opacity) === 0) return false;
+      const parentRect = parent.getBoundingClientRect();
+      if (parentRect.width > 2 && parentRect.height > 2) visibleParent = true;
+    }
+    return visibleParent;
   }
 
   function isVisible(element) {
@@ -1655,9 +1763,14 @@
     state.phase = "idle";
     state.runId += 1;
     clearTimeout(monitorTimer);
+    monitorObserver?.disconnect();
+    monitorObserver = null;
+    solveObserver?.disconnect();
+    clearTimeout(solveTimer);
   }
 
   function stop(status) {
+    cancelActiveSolveRequest();
     state.running = false;
     state.paused = false;
     state.status = state.monitoringEnabled ? "Monitorando atividade manual" : status;
@@ -1668,10 +1781,13 @@
   }
 
   function fail(message) {
+    message = DuoSolverShared.formatError(message);
+    saveFieldDiagnostic(message);
     if (!extensionContextAvailable()) {
       invalidateOldContext();
       return;
     }
+    cancelActiveSolveRequest();
     state.running = false;
     state.paused = true;
     state.status = "Intervenção necessária";
@@ -1680,12 +1796,31 @@
     publish();
   }
 
+  function saveFieldDiagnostic(message) {
+    if (!extensionContextAvailable()) return;
+    try {
+      const root = document.querySelector('main') || document.body;
+      const fields = [...root.querySelectorAll('input, textarea, [contenteditable], [role="textbox"]')]
+        .filter((element) => !DOM.isSensitiveInput(element)).slice(0, 20).map((element) => {
+          const rect = element.getBoundingClientRect();
+          return {
+            tag: element.tagName.toLowerCase(), type: element.getAttribute('type') || '',
+            role: element.getAttribute('role') || '', dataTest: element.getAttribute('data-test') || element.getAttribute('data-testid') || '',
+            contenteditable: element.getAttribute('contenteditable'), inheritedEditable: Boolean(element.isContentEditable),
+            disabled: Boolean(element.disabled), readOnly: Boolean(element.readOnly),
+            width: rect.width, height: rect.height, visible: isAnswerCandidateVisible(element),
+            writable: DOM.isStrictWritableTarget(element), inTranslationHint: isTranslationHint(element)
+          };
+        });
+      chrome.storage.local.set({ lastExerciseDiagnostic: { version: extensionVersion(), message, fields, exerciseType: snapshot().exerciseType, choices: snapshot().multipleChoiceOptions, createdAt: Date.now() } }).catch(() => {});
+    } catch (_cause) { /* Diagnostic capture must never interfere with the user. */ }
+  }
+
   function publicState() {
     return {
       running: state.running,
       paused: state.paused,
       monitoringEnabled: state.monitoringEnabled,
-      target: state.target,
       completed: state.completed,
       correct: state.correct,
       status: state.status,
@@ -1699,10 +1834,47 @@
       return;
     }
     try {
-      const pending = chrome.storage.local.set({ runnerState: publicState() });
-      pending?.catch?.(() => invalidateOldContext());
+      const pending = chrome.runtime.sendMessage({
+        type: MESSAGES.stateUpdate,
+        state: publicState()
+      });
+      pending?.catch?.((cause) => {
+        if (/extension context invalidated/i.test(cause?.message || "")) invalidateOldContext();
+      });
     } catch (_cause) {
       invalidateOldContext();
+    }
+  }
+
+  function watchSolvePage(page, runId) {
+    const key = makeChallengeKey(page);
+    let changed = false;
+    const observer = new MutationObserver(() => {
+      clearTimeout(solveTimer);
+      solveTimer = setTimeout(() => {
+        if (!isCurrent(runId)) return;
+        if (isEvaluatedFeedbackScreen() || makeChallengeKey(snapshot()) !== key) {
+          changed = true;
+          cancelActiveSolveRequest();
+        }
+      }, 60);
+    });
+    solveObserver = observer;
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['disabled', 'aria-disabled', 'aria-selected', 'aria-checked', 'aria-pressed', 'data-state'] });
+    return { changed: () => changed, stop() { observer.disconnect(); clearTimeout(solveTimer); if (solveObserver === observer) solveObserver = null; } };
+  }
+
+  function cancelActiveSolveRequest() {
+    solveObserver?.disconnect();
+    solveObserver = null;
+    clearTimeout(solveTimer);
+    const requestId = state.activeSolveRequestId;
+    if (!requestId || !extensionContextAvailable()) return;
+    state.activeSolveRequestId = "";
+    try {
+      chrome.runtime.sendMessage({ type: MESSAGES.cancelSolve, requestId }).catch?.(() => {});
+    } catch (_cause) {
+      // O contexto pode ter sido recarregado enquanto a solicitação era cancelada.
     }
   }
 
@@ -1716,12 +1888,27 @@
     monitorTimer = setTimeout(runPassiveMonitoring, delayMs);
   }
 
+  function startMonitorObserver() {
+    if (monitorObserver || !state.monitoringEnabled) return;
+    const root = document.body;
+    if (!root) return;
+    monitorObserver = new MutationObserver(() => schedulePassiveMonitoring(40));
+    monitorObserver.observe(root, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["disabled", "aria-selected", "aria-checked", "aria-pressed", "data-state"] });
+  }
+
+  function stopMonitorObserver() {
+    monitorObserver?.disconnect();
+    monitorObserver = null;
+    clearTimeout(monitorTimer);
+  }
+
   async function runPassiveMonitoring() {
     if (!extensionContextAvailable()) {
       invalidateOldContext();
       return;
     }
-    if (!state.monitoringEnabled || state.running || monitorBusy) return;
+    if (!state.monitoringEnabled || state.running) return;
+    if (monitorBusy) { monitorPending = true; return; }
     monitorBusy = true;
     try {
       const feedbackVisible = isEvaluatedFeedbackScreen();
@@ -1741,7 +1928,7 @@
         captureManualAnswer();
         const learnedSuccessfulAnswer = await learnFromSuccessfulFeedback();
         const learnedCorrection = await learnFromFeedback();
-        if (learnedSuccessfulAnswer || learnedCorrection) {
+        if (!state.running && (learnedSuccessfulAnswer || learnedCorrection)) {
           state.status = learnedCorrection
             ? "Correção manual aprendida"
             : "Resposta manual correta aprendida";
@@ -1753,10 +1940,42 @@
       // O monitor é passivo: uma tela transitória nunca deve interromper o usuário.
     } finally {
       monitorBusy = false;
+      if (monitorPending) { monitorPending = false; schedulePassiveMonitoring(0); }
     }
   }
 
+  function onManualInteraction(event) {
+    if (!event.isTrusted || !extensionContextAvailable() || DuoSolverWriting.isWriting()) return;
+    if (state.running) {
+      cancelActiveSolveRequest();
+      state.running = false;
+      state.paused = true;
+      state.runId += 1;
+      state.monitoringEnabled = true;
+      chrome.storage.local.set({ monitoringEnabled: true }).catch(() => {});
+      state.status = 'Você assumiu o exercício; aprendizado manual ativo';
+      state.error = '';
+      startMonitorObserver();
+      publish();
+    }
+    if (!state.monitoringEnabled) return;
+    if (!isEvaluatedFeedbackScreen()) {
+      const page = snapshot();
+      if (page.exerciseType !== 'general') rememberCurrentChallenge(page);
+      captureManualAnswer();
+    } else {
+      // Read synchronously before the user's Continue/Enter removes the feedback.
+      learnVisibleFeedback().catch(() => {});
+    }
+    schedulePassiveMonitoring(40);
+  }
+  for (const type of ['pointerdown', 'keydown', 'input', 'change']) {
+    document.addEventListener(type, onManualInteraction, true);
+  }
+  window.addEventListener('pagehide', () => { cancelActiveSolveRequest(); state.running = false; state.runId += 1; });
+
   document.addEventListener("click", (event) => {
+    if (!event.isTrusted) return;
     if (!state.monitoringEnabled || state.running) return;
     const control = event.target?.closest?.("button, [role='button']");
     const check = findProgressButton("check");
@@ -1772,22 +1991,22 @@
   document.addEventListener("input", () => schedulePassiveMonitoring(80), true);
   document.addEventListener("change", () => schedulePassiveMonitoring(80), true);
 
-  const monitorObserver = new MutationObserver(() => schedulePassiveMonitoring(140));
-  monitorObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-
   try {
-    chrome.storage.local.get({ monitoringEnabled: false }).then(({ monitoringEnabled }) => {
+    chrome.storage.local.get({ monitoringEnabled: true }).then(({ monitoringEnabled }) => {
       if (!extensionContextAvailable()) {
         invalidateOldContext();
         return;
       }
       state.monitoringEnabled = Boolean(monitoringEnabled);
       if (state.monitoringEnabled && !state.running && !state.paused) {
+        startMonitorObserver();
         state.status = "Monitorando atividade manual";
         publish();
         schedulePassiveMonitoring(0);
       }
-    }).catch(() => invalidateOldContext());
+    }).catch((cause) => {
+      if (/extension context invalidated/i.test(cause?.message || "")) invalidateOldContext();
+    });
   } catch (_cause) {
     invalidateOldContext();
   }

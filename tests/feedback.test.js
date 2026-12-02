@@ -1,0 +1,16 @@
+const assert = require('node:assert/strict');
+require('../shared.js');
+require('../content-feedback.js');
+const classify = globalThis.DuoSolverFeedback.classify;
+assert.equal(classify({ metadata: ['answer-incorrect'], lines: ['Try again'] }).outcome, 'incorrect');
+assert.equal(classify({ metadata: ['incorrect', 'correct'] }).outcome, 'incorrect');
+assert.equal(classify({ metadata: ['uncorrected', 'feedback'] }).outcome, 'unknown');
+assert.equal(classify({ metadata: ['blame'] }).outcome, 'unknown');
+assert.equal(classify({ metadata: ['answer-correct'] }).outcome, 'correct');
+assert.equal(classify({ metadata: ['feedbackCorrect'] }).outcome, 'correct');
+assert.equal(classify({ lines: ['Você acertou!'] }).outcome, 'correct');
+assert.equal(classify({ lines: ['Quase. Tente novamente.'] }).outcome, 'incorrect');
+assert.deepEqual(classify({ lines: ['Resposta correta:', 'The dog is small.', 'Continuar'] }), { outcome: 'incorrect', correction: 'The dog is small.' });
+assert.deepEqual(classify({ lines: ['Resposta correta:', 'Continuar'] }), { outcome: 'incorrect', correction: '' });
+assert.equal(classify({ lines: ['O cachorro é pequeno.'] }).outcome, 'unknown');
+console.log('feedback tests: ok');
