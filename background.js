@@ -11,31 +11,36 @@ if (typeof chrome.sidePanel?.setPanelBehavior === "function") {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 }
 
+// Ollama emits JSON keys in schema order. Put the reasoning and the complete
+// sentence BEFORE the answer, so the model decides the meaning first and only
+// then commits to tokens/options. Confidence and note always come last.
 const WORD_BANK_SCHEMA = {
   type: "object",
   properties: {
+    reasoning: { type: "string", maxLength: 400 },
+    completedSentence: { type: "string", minLength: 1, maxLength: 600 },
     answerTokens: {
       type: "array",
       minItems: 1,
       maxItems: 30,
       items: { type: "string" }
     },
-    completedSentence: { type: "string", maxLength: 600 },
     confidence: { type: "number", minimum: 0, maximum: 1 },
     note: { type: "string", maxLength: 200 }
   },
-  required: ["answerTokens", "confidence", "note"]
+  required: ["reasoning", "completedSentence", "answerTokens", "confidence", "note"]
 };
 
 const MULTIPLE_CHOICE_SCHEMA = {
   type: "object",
   properties: {
-    selectedText: { type: "string" },
+    reasoning: { type: "string", maxLength: 400 },
     completedSentence: { type: "string", maxLength: 500 },
+    selectedText: { type: "string" },
     confidence: { type: "number", minimum: 0, maximum: 1 },
     note: { type: "string", maxLength: 160 }
   },
-  required: ["selectedText", "completedSentence", "confidence", "note"]
+  required: ["reasoning", "completedSentence", "selectedText", "confidence", "note"]
 };
 
 const MATCHING_SCHEMA = {
@@ -72,11 +77,12 @@ const DIRECT_VOCABULARY_SCHEMA = {
 const TEXT_ANSWER_SCHEMA = {
   type: "object",
   properties: {
+    reasoning: { type: "string", maxLength: 400 },
     answerText: { type: "string", minLength: 1, maxLength: 500 },
     confidence: { type: "number", minimum: 0, maximum: 1 },
     note: { type: "string", maxLength: 160 }
   },
-  required: ["answerText", "confidence", "note"]
+  required: ["reasoning", "answerText", "confidence", "note"]
 };
 
 const FULL_TRANSLATION_SCHEMA = {
@@ -177,7 +183,9 @@ async function solve(snapshot, execution = {}) {
       execution.metrics.thinkingCalls += Number(Boolean(runtime.think));
       if (!execution.metrics.models.includes(model)) execution.metrics.models.push(model);
     }
-    return requestOllama(input, model, schema, systemPrompt, { ...runtime, signal: execution.signal });
+    return requestOllama(input, model, schema, systemPrompt, {
+      ...runtime, signal: execution.signal, onMetrics: (call) => accumulateCallMetrics(execution.metrics, call)
+    });
   };
   const saved = await chrome.storage.local.get({
     ollamaModel: MODELS.accurate,
@@ -196,17 +204,74 @@ async function solve(snapshot, execution = {}) {
   } else {
     throw new Error(`ERRO 301 - Não reconheci os controles deste exercício (${snapshot?.exerciseType || "sem classificação"}). Exporte Memória e diagnóstico no painel para identificar o formato real.`);
   }
-  if (solution.confirmedMemory) return solution;
+  // Memory answers are official Duolingo answers. A thinking review that
+  // re-solved the exercise and reached the same answer already is the
+  // independent check; a third call would only add latency.
+  if (solution.confirmedMemory || solution.reviewAgreed) return solution;
   return verifyBeforeExecution(snapshot, solution, ollamaModel, ask);
 }
 
+function accumulateCallMetrics(metrics, call) {
+  if (!metrics || !call) return;
+  metrics.promptTokens = (metrics.promptTokens || 0) + call.promptTokens;
+  metrics.outputTokens = (metrics.outputTokens || 0) + call.outputTokens;
+  metrics.loadMs = (metrics.loadMs || 0) + call.loadMs;
+  metrics.ollamaMs = (metrics.ollamaMs || 0) + call.totalMs;
+  metrics.maxPromptTokens = Math.max(metrics.maxPromptTokens || 0, call.promptTokens);
+  // A load above one second means Ollama (re)loaded the model for this call.
+  metrics.modelLoads = (metrics.modelLoads || 0) + Number(call.loadMs > 1000);
+  metrics.truncatedOutputs = (metrics.truncatedOutputs || 0) + Number(call.doneReason === "length");
+  // The prompt filled the whole context window, so Ollama cut part of it.
+  metrics.contextOverflows = (metrics.contextOverflows || 0) +
+    Number(call.promptTokens >= (DuoSolverOllama.NUM_CTX || 8192));
+}
+
+// Text form of the proposed answer, so the reviewer compares words instead
+// of opaque element IDs, and the code can check agreement deterministically.
+function proposedAnswerText(snapshot, solution) {
+  const actions = Array.isArray(solution?.actions) ? solution.actions : [];
+  if (snapshot?.exerciseType === "text_input") return String(actions[0]?.value || "");
+  if (snapshot?.exerciseType === "multiple_choice") {
+    const option = (snapshot.multipleChoiceOptions || []).find((item) => item.id === actions[0]?.id);
+    return option?.text || "";
+  }
+  if (snapshot?.exerciseType === "word_bank") {
+    const byId = new Map((snapshot.wordBankTokens || []).map((token) => [token.id, token.text]));
+    return actions.map((action) => byId.get(action.id) || "").filter(Boolean).join(" ");
+  }
+  return "";
+}
+
+function sameAnswer(left, right) {
+  const a = normalizeAnswer(left);
+  return Boolean(a) && a === normalizeAnswer(right);
+}
+
+const VERIFY_SCHEMA = {
+  type: "object",
+  properties: {
+    independentAnswer: { type: "string", maxLength: 600 },
+    approved: { type: "boolean" },
+    confidence: { type: "number", minimum: 0, maximum: 1 },
+    note: { type: "string", maxLength: 300 }
+  },
+  required: ["independentAnswer", "approved", "confidence", "note"]
+};
+
+// Approval no longer rests on the model's self-reported confidence alone.
+// The reviewer writes its own answer first; if it matches the proposal word
+// for word, that agreement is the evidence. A different but acceptable
+// wording (translations have many valid forms) still needs approved=true
+// and a high confidence.
+const VERIFY_MIN_CONFIDENCE_WITHOUT_AGREEMENT = 0.9;
+
 async function verifyBeforeExecution(snapshot, solution, model, ask = requestOllama) {
-  const schema = {
-    type: 'object', properties: {
-      approved: { type: 'boolean' }, confidence: { type: 'number', minimum: 0, maximum: 1 },
-      note: { type: 'string', maxLength: 300 }
-    }, required: ['approved', 'confidence', 'note']
-  };
+  const proposedText = proposedAnswerText(snapshot, solution);
+  const answerKind = snapshot.exerciseType === "text_input"
+    ? (snapshot.textEntryMode === "cloze" ? "only the words typed inside the blank, without the fixed text around it" : "the complete text typed in the field")
+    : snapshot.exerciseType === "multiple_choice" ? "the exact text of the option you would select"
+    : snapshot.exerciseType === "word_bank" ? "the bank words you would click, in order, joined by spaces"
+    : "an empty string (pairs are judged from the IDs)";
   const reviewed = await ask(`Review this exercise BEFORE any clicks, typing or submission. A wrong answer costs the user a life.
 EXERCISE_JSON:
 ${JSON.stringify({ type: snapshot.exerciseType, lines: snapshot.challengePromptLines || snapshot.exercisePromptLines,
@@ -215,13 +280,20 @@ ${JSON.stringify({ type: snapshot.exerciseType, lines: snapshot.challengePromptL
     storyContext: snapshot.storyContext, audioWordBankPrompt: snapshot.audioWordBankPrompt, rejectedAnswers: snapshot.rejectedAnswers })}
 PROPOSED_SOLUTION_JSON:
 ${JSON.stringify(solution)}
-Independently solve the exercise from the visible evidence, then compare it with the proposed actions. Check every meaning unit, tense, quantity, negation, fixed text, token order and selected ID. Approve only if the proposal matches your independently derived answer. If audio or any other missing information is essential, or a materially different answer is equally plausible, set approved=false. Never guess to keep the automation moving. Self-reported confidence in the proposal is not evidence. Return approved=false if you remain uncertain; do not propose replacement actions.`, model, schema,
+PROPOSED_ANSWER_TEXT:
+${JSON.stringify(proposedText)}
+First solve the exercise yourself from the visible evidence and write in independentAnswer ${answerKind}. Then compare it with the proposal. Check every meaning unit, tense, quantity, negation, fixed text, token order and selected ID. Set approved=true only if the proposal is a correct answer: either it matches your answer or it is an equally correct wording of the same meaning. If audio or any other missing information is essential, or a materially different answer is equally plausible, set approved=false. Never guess to keep the automation moving. Self-reported confidence in the proposal is not evidence. Do not propose replacement actions.`, model, VERIFY_SCHEMA,
     'You are a conservative accuracy reviewer. Preserve the user’s limited lives: abstain when evidence is incomplete or ambiguous. Return only the requested JSON.',
-    { think: true, numPredict: 1600 });
-  if (reviewed.approved !== true || !Number.isFinite(reviewed.confidence) || reviewed.confidence < 0.95 || reviewed.confidence > 1) {
+    { think: true });
+  const confidence = Number(reviewed.confidence);
+  const validConfidence = Number.isFinite(confidence) && confidence >= 0 && confidence <= 1;
+  const agreed = Boolean(proposedText) && sameAnswer(reviewed.independentAnswer, proposedText);
+  const approved = reviewed.approved === true && validConfidence &&
+    (agreed || confidence >= VERIFY_MIN_CONFIDENCE_WITHOUT_AGREEMENT);
+  if (!approved) {
     throw new Error('ERRO 321 - A revisão não confirmou a resposta com segurança. A automação pausou antes de responder; resolva ou confira manualmente.');
   }
-  return { ...solution, independentlyReviewed: true, confidence: reviewed.confidence };
+  return { ...solution, independentlyReviewed: true, reviewAgreed: agreed, confidence };
 }
 
 async function solveMatching(snapshot, ollamaModel, ask = requestOllama) {
@@ -242,7 +314,7 @@ Escolha os pares pelo significado, traduzindo mentalmente quando necessário. Re
     ollamaModel,
     schema,
     "Você resolve atividades de associação. Encontre todos os pares de tradução e retorne somente cliques nos cartões fornecidos, dois por par.",
-    { think: false, numPredict: 700, numCtx: 4096 }
+    { think: false, numPredict: 700 }
   );
   const actions = Array.isArray(result.actions) ? result.actions : [];
   if (actions.length !== cards.length || actions.length % 2 !== 0) {
@@ -313,11 +385,9 @@ ${JSON.stringify(snapshot.learningExamples || [])}
 RETRY_CONTEXT:
 ${JSON.stringify({ level: snapshot.retryLevel || 0, previousAttempt: snapshot.previousAttempt || "" })}
 
-TRANSLATION_FIRST_RULE:
-1. Translate the complete source phrase into one natural sentence in TARGET_LANGUAGE and put that sentence in completedSentence.
-2. Only after deciding the natural sentence, decompose that same sentence into answerTokens in natural target-language order.
-3. Never translate word by word or preserve source-language word order. For example, Portuguese "carro vermelho" becomes English "red car", not "car red". In English, adjectives normally precede nouns; in Portuguese, they normally follow nouns when that is natural.
-4. Preserve idioms, contractions, articles, prepositions, agreement, tense and every meaning unit. The available tokens are a closed vocabulary, so map the natural sentence to the closest exact tokens offered.
+TRANSLATION_RULE:
+Translate the meaning of the complete source sentence into one natural sentence in TARGET_LANGUAGE. Never translate word by word or keep source-language word order (Portuguese "carro vermelho" is English "red car", not "car red"). Preserve idioms, contractions, articles, prepositions, agreement, tense and every meaning unit.
+In reasoning, state in at most two short sentences the source meaning units (subject, verb and tense, objects, modifiers, negation, time and place) and how they map to TARGET_LANGUAGE.
 
 Entry mode: ${isCloze ? "complete only the missing blank" : "write the full requested translation"}.
 
@@ -337,7 +407,7 @@ ${isCloze ? "Do not repeat the words already shown before or after the blank." :
     ollamaModel,
     TEXT_ANSWER_SCHEMA,
     "You solve language-learning text fields faithfully. First account for every part of the source sentence, then return only the text that belongs inside the actual answer field. Never click or repeat translation hints.",
-    { think: false, numPredict: 500, numCtx: 4096 }
+    { think: false, numPredict: 500 }
   );
   const draftAnswer = String(result.answerText || "").trim();
   const reviewed = DuoSolverValidators.textNeedsReview(snapshot, result, draftAnswer, false)
@@ -351,6 +421,7 @@ ${isCloze ? "Do not repeat the words already shown before or after the blank." :
   assertTextNotRejected(answerText, snapshot);
   return {
     actions: [{ type: "fill", id: snapshot.writableElement.id, value: answerText }],
+    reviewAgreed: Boolean(reviewed.reviewed) && sameAnswer(draftAnswer, answerText),
     confidence: Math.min(Number(result.confidence) || 0, Number(reviewed.confidence) || 0),
     note: reviewed.changed ? "Resposta textual corrigida pela revisão local." : result.note
   };
@@ -394,7 +465,7 @@ Translate the entire source sentence into fullTranslation, including its subject
     ollamaModel,
     FULL_TRANSLATION_SCHEMA,
     "Translate the entire sentence faithfully, preserving the subject and proper names and the required fixed prefix and suffix.",
-    { think: false, numPredict: 500, numCtx: 4096 }
+    { think: false, numPredict: 500 }
   );
   let draftAnswer = extractMissingText(result.fullTranslation, context);
   const initialProposal = String(result.fullTranslation || "").slice(0, 600);
@@ -416,7 +487,7 @@ Return answerText containing ONLY the missing words to type in the field. Return
       ollamaModel,
       CLOZE_REPAIR_SCHEMA,
       "Solve the missing span, then verify the complete translation against the source. Return only the requested JSON with answerText and completedSentence.",
-      { think: false, numPredict: 500, numCtx: 4096 }
+      { think: false, numPredict: 500 }
     );
     const aligned = extractMissingText(result.completedSentence, context);
     draftAnswer = aligned && DuoSolverShared.answerIdentity(aligned) === DuoSolverShared.answerIdentity(result.answerText)
@@ -447,6 +518,7 @@ Return answerText containing ONLY the missing words to type in the field. Return
   assertTextNotRejected(answerText, snapshot);
   return {
     actions: [{ type: "fill", id: snapshot.writableElement.id, value: answerText }],
+    reviewAgreed: Boolean(reviewed.reviewed) && sameAnswer(draftAnswer, answerText),
     confidence: Math.min(Number(result.confidence) || 0, Number(reviewed.confidence) || 0),
     note: reviewed.changed ? "Trecho da lacuna corrigido pela revisão local." : result.note
   };
@@ -497,7 +569,7 @@ The answerText must contain exactly what belongs inside the editable field, in t
     ollamaModel,
     TEXT_REVIEW_SCHEMA,
     "You are the final accuracy reviewer for a language-learning answer. Return only a corrected field value and review metadata. Do not accept nonsense or text copied from the instruction.",
-    { think: true, numPredict: 1200 }
+    { think: true }
   );
   let answerText = String(result.answerText || "").trim();
   if (isCloze) {
@@ -510,7 +582,7 @@ The answerText must contain exactly what belongs inside the editable field, in t
     throw new Error("ERRO 311 - A revisão local não produziu uma resposta textual válida.");
   }
   assertTextNotRejected(answerText, snapshot);
-  return { ...result, answerText };
+  return { ...result, answerText, reviewed: true };
 }
 
 async function solveMultipleChoice(snapshot, ollamaModel, fastVocabularyModel = ollamaModel, ask = requestOllama) {
@@ -574,7 +646,8 @@ Decision procedure:
 2. Reject any option contradicted by the passage or that makes the completed target sentence ungrammatical.
 3. Among the remaining options, choose the one matching the source meaning or story facts.
 4. In English, a word ending in apostrophe-s is possessive or a contraction. It cannot act as a standalone time adverb after a completed noun phrase (for example, "the letter tomorrow's" is invalid, while "the letter tomorrow" is valid).
-5. Write the resulting complete sentence in completedSentence. For a reading-comprehension question without a blank, write a short answer containing the selected option text.
+5. Write the resulting complete sentence in completedSentence BEFORE choosing selectedText. For a reading-comprehension question without a blank, write a short answer containing the selected option text.
+6. In reasoning, compare the options in at most two short sentences before deciding.
 
 Return selectedText copied exactly from one unselected ANSWER_OPTIONS_JSON text value. Do not choose by list position: independently evaluate all options, including the second and third. The completed target sentence is decisive. Never choose a navigation, exit, close, skip, or lesson control.`;
   const result = await ask(
@@ -582,7 +655,7 @@ Return selectedText copied exactly from one unselected ANSWER_OPTIONS_JSON text 
     ollamaModel,
     schema,
     "You solve vocabulary and sentence-completion multiple-choice questions. Select exactly one supplied answer text using meaning and grammar. Only option texts in the schema are allowed.",
-    { think: false, numPredict: 400, numCtx: 4096 }
+    { think: false, numPredict: 700 }
   );
   const firstSelected = allowedOptions.find((option) =>
     normalizeToken(option.text) === normalizeToken(result.selectedText));
@@ -598,7 +671,7 @@ Independently solve the question again. Check every option against meaning, gram
     ollamaModel,
     schema,
     "You are the final independent reviewer for a Duolingo multiple-choice answer. Re-solve the problem and return exactly one supplied option. Accuracy is more important than speed.",
-    { think: true, numPredict: 1200 }
+    { think: true }
   ) : result;
   const selected = allowedOptions.find((option) => normalizeToken(option.text) === normalizeToken(reviewed.selectedText));
   if (!selected) {
@@ -607,6 +680,7 @@ Independently solve the question again. Check every option against meaning, gram
   assertNotRejected(selected.text, snapshot);
   return {
     actions: [{ type: "click", id: selected.id, value: "" }],
+    reviewAgreed: needsReview && normalizeToken(result.selectedText) === normalizeToken(reviewed.selectedText),
     confidence: Math.min(Number(result.confidence) || 0, Number(reviewed.confidence) || 0),
     note: !needsReview
       ? "Alternativa aprovada pela validação estrutural."
@@ -621,7 +695,7 @@ async function solveDirectVocabularyChoice(snapshot, term, allowedOptions, ollam
   schema.properties.selectedText.enum = [...new Set(allowedOptions.map((option) => option.text))];
   const input = `Translate SOURCE_TERM and choose its exact equivalent from OPTIONS_JSON. Copy the chosen option exactly.\n\nSOURCE_TERM: ${JSON.stringify(term)}\nOPTIONS_JSON: ${JSON.stringify(allowedOptions.map((option) => option.text))}`;
   const systemPrompt = "Choose the exact translation of the supplied word or short phrase. Return only the constrained JSON field selectedText.";
-  const runtime = { think: false, numPredict: 40, numCtx: 1024 };
+  const runtime = { think: false, numPredict: 40 };
   let result;
   try {
     result = await ask(input, fastVocabularyModel, schema, systemPrompt, { ...runtime, fast: true });
@@ -709,7 +783,7 @@ ${JSON.stringify(snapshot.rejectedAnswers || [])}
 RETRY_CONTEXT:
 ${JSON.stringify({ level: snapshot.retryLevel || 0, previousAttempt: snapshot.previousAttempt || "" })}
 
-Return answerTokens copied exactly from the bank, in the order to click them. Each occurrence can be used once. completedSentence must contain ONLY those selected bank words joined in that order, excluding all fixed context. Before returning, verify the grammar of the full sentence including the visible fixed context. Do not choose tokens based on their displayed order.` : `Translate the visible exercise using ONLY the supplied word-bank tokens.
+In reasoning, say in one short sentence what the full sentence (fixed context plus your words) must say. Write completedSentence first, then answerTokens copied exactly from the bank, in the order to click them. Each occurrence can be used once. completedSentence must contain ONLY those selected bank words joined in that order, excluding all fixed context. Before returning, verify the grammar of the full sentence including the visible fixed context. Do not choose tokens based on their displayed order.` : `Translate the visible exercise using ONLY the supplied word-bank tokens.
 
 TARGET_LANGUAGE: ${requestedTargetLanguage(snapshot) || "Not stated explicitly; infer it from the instruction, never from the instruction language."}
 Hard language rule: answerTokens MUST form a natural answer in TARGET_LANGUAGE. Never answer in the language used by the instruction line.
@@ -747,13 +821,14 @@ Hard constraints:
 4. Preserve EVERY source meaning unit: copulas, articles, nouns, adjectives, and relations. Do not shorten or summarize.
 5. Translate each comma-separated source segment independently and preserve segment order. Tokens for the first segment must precede tokens for later segments.
 6. Within each segment, use natural target-language grammar. In Portuguese, descriptive adjectives normally follow the noun.
-7. An informal positive adjective such as "cool" may map to "interessante" when that is the offered adjective.
-8. When translating to Portuguese, English "his/her + noun" may map to "o/a + noun + dele/dela" when those tokens are offered.
-9. Distractors may exist; omit only tokens that do not represent the source. Some exercises legitimately require every token.
-10. Never preserve the displayed bank order unless it is coincidentally correct.
-11. If a preferred translation needs an unavailable word, use the closest available equivalent.
-12. If UNIQUE_CAPITALIZED_START_CANDIDATE is not null, it is the likely first word. Put it first unless the source meaning proves it is a distractor.
-13. Before returning JSON, verify token counts, complete meaning, segment order, and grammar.`;
+7. When translating to Portuguese, English "his/her + noun" may map to "o/a + noun + dele/dela" when those tokens are offered.
+8. Distractors may exist; omit only tokens that do not represent the source. Some exercises legitimately require every token.
+9. Never preserve the displayed bank order unless it is coincidentally correct.
+10. If a preferred translation needs an unavailable word, use the closest available equivalent.
+11. If UNIQUE_CAPITALIZED_START_CANDIDATE is not null, it is the likely first word. Put it first unless the source meaning proves it is a distractor.
+12. Write completedSentence (the natural target sentence) BEFORE answerTokens; answerTokens must spell that same sentence with the available tokens.
+13. In reasoning, state in at most two short sentences the source meaning units (subject, verb and tense, objects, modifiers, negation, time and place) and how they map to TARGET_LANGUAGE.
+14. Before returning JSON, verify token counts, complete meaning, segment order, and grammar.`;
   const result = await ask(
     prompt,
     ollamaModel,
@@ -761,7 +836,7 @@ Hard constraints:
     snapshot.audioWordBankPrompt
       ? "Complete the visible sentence from the closed word bank in the same language. Return only the missing bank tokens in grammatical order. Do not translate or repeat the fixed text."
       : "Solve Duolingo translations exactly. Preserve every semantic component and the source segment order. The word bank is a hard closed vocabulary: never invent a token, never copy its display order, and exclude only true distractors.",
-    { think: false, numPredict: 600, numCtx: 4096 }
+    { think: false, numPredict: 900 }
   );
   const sourceText = extractWordBankSourceText(promptLines);
   const unavailableTokens = findUnavailableAnswerTokens(result.answerTokens, tokens);
@@ -779,7 +854,7 @@ ${snapshot.audioWordBankPrompt ? "Independently complete the visible sentence us
     ollamaModel,
     wordBankSchema,
     "You are the final independent reviewer for a Duolingo word-bank translation. Reconstruct the exact translation using only available tokens. Accuracy is more important than speed.",
-    { think: true, numPredict: 2200 }
+    { think: true }
   ) : result;
   const phraseActions = mapLearnedAnswer(reviewed.completedSentence, tokens);
   const actions = phraseActions || mapAnswerTokens(reviewed.answerTokens, tokens);
@@ -788,8 +863,13 @@ ${snapshot.audioWordBankPrompt ? "Independently complete the visible sentence us
     throw new Error(`ERRO 316 - A resposta do banco não está no idioma solicitado (${requestedTargetLanguage(snapshot) || "idioma do exercício"}); tentativa bloqueada.`);
   }
   assertActionsNotRejected(actions, tokens, snapshot);
+  const firstActions = needsReview && unavailableTokens.length === 0
+    ? (mapLearnedAnswer(result.completedSentence, tokens) || safeMapAnswerTokens(result.answerTokens, tokens))
+    : null;
   return {
     actions,
+    reviewAgreed: Boolean(firstActions) &&
+      JSON.stringify(firstActions.map((action) => action.id)) === JSON.stringify(actions.map((action) => action.id)),
     confidence: Math.min(Number(result.confidence) || 0, Number(reviewed.confidence) || 0),
     note: !needsReview
       ? "Tradução aprovada pela validação estrutural e pela composição da frase."
@@ -874,6 +954,10 @@ function mapAnswerTokens(answerTokens, availableTokens) {
     const [token] = unused.splice(index, 1);
     return { type: "click", id: token.id, value: "" };
   });
+}
+
+function safeMapAnswerTokens(answerTokens, availableTokens) {
+  try { return mapAnswerTokens(answerTokens, availableTokens); } catch (_cause) { return null; }
 }
 
 function findUnavailableAnswerTokens(answerTokens, availableTokens) {
@@ -1005,14 +1089,23 @@ function decodeHtmlEntities(value) {
   return text;
 }
 
+const RETRYABLE_OUTPUT_ERRORS = new Set(["OllamaTruncatedError", "OllamaFormatError"]);
+
 async function requestOllama(input, ollamaModel, schema, systemPrompt, runtime = {}) {
   let solution;
   try {
     solution = await DuoSolverOllama.request(input, ollamaModel, schema, systemPrompt, runtime);
   } catch (cause) {
+    const brokenOutput = cause instanceof SyntaxError || RETRYABLE_OUTPUT_ERRORS.has(cause?.name);
     if (runtime.think && !runtime.didFallback &&
-        (cause instanceof SyntaxError || /think|reason|nao devolveu|não devolveu/i.test(cause?.message || ""))) {
+        (brokenOutput || /think|reason|nao devolveu|não devolveu/i.test(cause?.message || ""))) {
       return retryWithoutThinking(input, ollamaModel, schema, systemPrompt, runtime);
+    }
+    if (!runtime.think && !runtime.didRetry && cause?.name === "OllamaTruncatedError") {
+      // A short output budget cut the JSON; retry once with twice the budget.
+      return requestOllama(input, ollamaModel, schema, systemPrompt, {
+        ...runtime, numPredict: Math.min((runtime.numPredict || 700) * 2, 2400), didRetry: true
+      });
     }
     throw cause;
   }

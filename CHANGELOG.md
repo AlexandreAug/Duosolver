@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.61.0
+
+- Melhora a precisão da IA local: os schemas pedem a frase completa e um raciocínio curto antes da resposta; o modo thinking usa a amostragem recomendada para o Qwen3 com orçamento de 4096 tokens; num_ctx fixo em 8192 evita recarregar o modelo e cortar o contexto das histórias; respostas cortadas (ERRO 213) ou com JSON inválido são repetidas automaticamente; a revisão final escreve a própria resposta e aprova pela concordância, sem depender só da confiança declarada; a terceira chamada é dispensada quando a revisão condicional já confirmou a resposta; o diagnóstico registra tokens, recargas do modelo e cortes; novo scripts/benchmark-models.js compara modelos com as respostas oficiais da memória.
+
 ## 0.60.29
 
 - Prioriza preservar vidas com revisão final de toda resposta nova antes de agir; pausa sem insistir quando a revisão é incerta (ERRO 321) e interrompe após feedback incorreto (ERRO 417).

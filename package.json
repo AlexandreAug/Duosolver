@@ -1,6 +1,6 @@
 {
   "name": "duosolver",
-  "version": "0.60.29",
+  "version": "0.61.0",
   "private": true,
   "description": "Extensão local do DuoSolver",
   "scripts": {

@@ -335,11 +335,55 @@ module.exports = (async () => {
   assert.deepEqual(Array.from(assembly.actions, action => action.id), ['to', 'the', 'door']);
   assert.equal(assemblyCalls, 1);
   const proposal = { actions: [{ type: 'fill', id: 'field', value: 'six apples' }], confidence: .99 };
-  for (const review of [{ approved: false, confidence: 1 }, { approved: true, confidence: .94 }, { approved: true, confidence: 1.1 }, { approved: true }, {}]) {
-    await assert.rejects(() => context.verifyBeforeExecution(apples, proposal, 'test', async () => review), /ERRO 321/);
+  const typedApples = { ...apples, exerciseType: 'text_input' };
+  for (const review of [
+    { independentAnswer: 'six apples', approved: false, confidence: 1 },
+    { independentAnswer: 'seven apples', approved: true, confidence: .85 },
+    { independentAnswer: 'six apples', approved: true, confidence: 1.1 },
+    { independentAnswer: 'six apples', approved: true },
+    { approved: true, confidence: .5 },
+    {}
+  ]) {
+    await assert.rejects(() => context.verifyBeforeExecution(typedApples, proposal, 'test', async () => review), /ERRO 321/);
   }
-  const verified = await context.verifyBeforeExecution(apples, proposal, 'test', async () => ({ approved: true, confidence: .99 }));
+  let reviewPrompt = '';
+  const verified = await context.verifyBeforeExecution(typedApples, proposal, 'test', async (prompt, _model, schema, _system, runtime) => {
+    reviewPrompt = prompt;
+    assert.deepEqual(Object.keys(schema.properties), ['independentAnswer', 'approved', 'confidence', 'note'],
+      'o revisor deve escrever a própria resposta antes de aprovar');
+    assert.equal(runtime.think, true);
+    return { independentAnswer: 'Six apples.', approved: true, confidence: .6 };
+  });
+  assert.match(reviewPrompt, /PROPOSED_ANSWER_TEXT:\n"six apples"/, 'o revisor deve ver o texto, não só o ID');
   assert.equal(verified.independentlyReviewed, true);
+  assert.equal(verified.reviewAgreed, true, 'resposta independente igual aprova sem depender da confiança declarada');
+  const paraphrase = await context.verifyBeforeExecution(typedApples, proposal, 'test', async () =>
+    ({ independentAnswer: 'half a dozen apples', approved: true, confidence: .92 }));
+  assert.equal(paraphrase.reviewAgreed, false, 'redação diferente aprovada exige confiança alta');
+
+  // Schemas: Ollama gera as chaves na ordem do schema; a frase vem antes da resposta.
+  const order = (name) => Array.from(vm.runInContext(`Object.keys(${name}.properties)`, context));
+  assert.deepEqual(order('WORD_BANK_SCHEMA').slice(0, 3), ['reasoning', 'completedSentence', 'answerTokens']);
+  assert.deepEqual(order('MULTIPLE_CHOICE_SCHEMA').slice(0, 3), ['reasoning', 'completedSentence', 'selectedText']);
+  assert.deepEqual(order('TEXT_ANSWER_SCHEMA').slice(0, 2), ['reasoning', 'answerText']);
+  for (const name of ['WORD_BANK_SCHEMA', 'MULTIPLE_CHOICE_SCHEMA', 'TEXT_ANSWER_SCHEMA']) {
+    assert.deepEqual(order(name).slice(-2), ['confidence', 'note'], `${name}: confiança deve vir depois da resposta`);
+  }
+
+  // Revisão condicional que confirma a primeira resposta dispensa a terceira chamada.
+  const choiceSnapshot = {
+    clientVersion: vm.runInContext('DuoSolverShared.VERSION', context),
+    exerciseType: 'multiple_choice', mistakeCount: 1, retryLevel: 0, rejectedAnswers: [],
+    challengePromptLines: ['Complete the sentence:', 'She ___ happy.'], pageText: 'She ___ happy.',
+    multipleChoiceOptions: [{ id: 'a', text: 'is' }, { id: 'b', text: 'are' }]
+  };
+  let choiceCalls = 0;
+  const choice = await context.solveMultipleChoice(choiceSnapshot, 'test', 'test', async () => {
+    choiceCalls += 1;
+    return { reasoning: '', completedSentence: 'She is happy.', selectedText: 'is', confidence: .9, note: '' };
+  });
+  assert.equal(choiceCalls, 2);
+  assert.equal(choice.reviewAgreed, true);
 })();
 
 context.accentTokens = [{ id: 'accent', text: 'está' }, { id: 'plain', text: 'esta' }];

@@ -67,4 +67,5 @@ Para o ERRO 308, **Exportar memória e diagnóstico** inclui `lastClozeDiagnosti
 - ERRO 210: conexão com o Ollama indisponível.
 - ERRO 211: resposta HTTP inesperada do Ollama.
 - ERRO 212: resposta JSON inválida do modelo.
+- ERRO 213: o modelo atingiu o limite de tokens antes de terminar a resposta (a extensão tenta de novo uma vez automaticamente).
 - ERRO 900: erro inesperado sem código específico; a descrição original é preservada.

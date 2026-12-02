@@ -20,7 +20,7 @@
     fast: "qwen3:4b"
   });
 
-  const VERSION = "0.60.29";
+  const VERSION = "0.61.0";
 
   // Preserve codes across background/content/panel boundaries.
   function formatError(cause, fallbackCode = 900) {

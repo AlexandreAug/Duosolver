@@ -4,13 +4,14 @@ Extensão local para Chrome/Edge que resolve exercícios textuais de uma sessão
 
 > Aviso: automatizar atividades reduz o valor pedagógico e pode contrariar regras ou métricas do Duolingo. Use por sua conta e mantenha a extensão desativada em páginas que não sejam atividades.
 
-## O que a versão 0.60.29 faz
+## O que a versão 0.61.0 faz
 
 - Executa até o fim da sessão, sem um limite artificial de exercícios.
 - Mantém execução, pausa, progresso e cancelamento separados por aba.
 - Mostra `acertos/exercícios (percentual%)` no painel.
 - Resolve campos de texto, lacunas inline, bancos de palavras, alternativas, pares de tradução e perguntas textuais de histórias.
-- Prioriza preservar vidas: respostas novas recebem revisão separada antes de qualquer ação. Sem aprovação e confiança de pelo menos 95% na revisão, pausa com `ERRO 321`, sem insistir automaticamente. Essa confiança é uma estimativa do modelo, não uma garantia de acerto.
+- Prioriza preservar vidas: respostas novas recebem revisão separada antes de qualquer ação. O revisor escreve a própria resposta antes de julgar; a proposta é aprovada quando as duas coincidem, ou quando o revisor a aprova como redação equivalente com confiança de pelo menos 90%. Caso contrário, pausa com `ERRO 321`, sem insistir automaticamente. Quando a revisão condicional com raciocínio já confirmou a primeira resposta, a revisão final é dispensada.
+- Pede ao modelo a frase completa e um raciocínio curto antes da resposta, usa a amostragem recomendada para o modo thinking do Qwen3 e mantém `num_ctx` fixo em 8192 para não recarregar o modelo entre chamadas.
 - Ao receber feedback incorreto, aprende a correção e pausa com `ERRO 417`. O botão **Continuar** do painel permite retomar após a conferência do usuário.
 - Ignora rapidamente desafios que dependem exclusivamente de áudio ou fala; desafios com texto visível continuam sendo resolvidos.
 - Enunciados “Forme a frase que você ouvir” com cartões textuais seguem pelo banco de palavras, mesmo com menos de quatro tokens. Quando já há um trecho fixo, escolhe apenas a continuação, sem repeti-lo nem clicar em “Não posso ouvir agora”.
@@ -41,6 +42,16 @@ Extensão local para Chrome/Edge que resolve exercícios textuais de uma sessão
 - [Ollama](https://ollama.com/download/windows).
 - Modelo principal `qwen3:14b`. Você também pode escolher `qwen3:4b` no painel se preferir um modelo menor.
 - Memória de vídeo suficiente para o modelo escolhido. Se `qwen3:14b` não couber, use um modelo menor no campo **Modelo**, com possível perda de precisão.
+
+## Comparar modelos
+
+Exporte **Memória e diagnóstico** no painel e, com o Ollama aberto, rode nesta pasta:
+
+```powershell
+node scripts/benchmark-models.js duosolver-memory.json qwen3:14b gemma3:12b
+```
+
+O script traduz as frases que o Duolingo já confirmou e mostra, por modelo, a taxa de acerto exato, o F1 de palavras, o tempo por frase e os tokens por segundo. Use `--think` para medir com raciocínio e `--limit 100` para mais frases. Com 16 GB de VRAM, bons candidatos são `qwen3:14b` (atual), `gemma3:12b` e `gpt-oss:20b`. Confira com `ollama ps` se o modelo está 100% na GPU.
 
 ## Preparar o Ollama
 

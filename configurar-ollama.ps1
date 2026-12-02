@@ -31,6 +31,11 @@ $AuthorizedOrigins = @($ExistingOrigins -split ',' | ForEach-Object { $_.Trim() 
 [Environment]::SetEnvironmentVariable("OLLAMA_ORIGINS", (($AuthorizedOrigins | Select-Object -Unique) -join ','), "User")
 Write-Host "Origem autorizada: $ExtensionOrigin" -ForegroundColor Green
 Write-Host "Ollama encontrado em: $OllamaExecutable" -ForegroundColor Green
+
+# Flash attention reduz o uso de VRAM do contexto e acelera prompts longos em
+# GPUs NVIDIA recentes, sem alterar as respostas.
+[Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
+Write-Host "OLLAMA_FLASH_ATTENTION=1 configurado." -ForegroundColor Green
 Write-Host "Encerre completamente o Ollama e abra-o novamente para aplicar a origem." -ForegroundColor Yellow
 
 if ($PullModels) {
